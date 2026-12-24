@@ -153,3 +153,36 @@ class OkxBBO:
 
     def stop(self):
         self._running = False
+
+
+BINANCE_WS_DEPTH = "wss://data-stream.binance.vision/ws/btcusdt@depth20@100ms"
+
+
+class BinanceDepth:
+    """Top 20 levels of the BTCUSDT book, pushed whole every 100ms. Read by skew.py."""
+
+    def __init__(self, url: str = BINANCE_WS_DEPTH):
+        self._url = url
+        self.bids: list[tuple[float, float]] = []
+        self.asks: list[tuple[float, float]] = []
+        self.updated = 0.0
+
+    async def run(self):
+        import time
+        reconnect_delay = 1.0
+        while True:
+            try:
+                async with websockets.connect(self._url, ping_interval=20, ping_timeout=10, max_queue=None) as ws:
+                    logger.info("Connected to %s", self._url)
+                    reconnect_delay = 1.0
+                    async for raw in ws:
+                        msg = json.loads(raw)
+                        self.bids = [(float(p), float(q)) for p, q in msg["bids"]]
+                        self.asks = [(float(p), float(q)) for p, q in msg["asks"]]
+                        self.updated = time.time()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error("Depth feed disconnected: %s. Reconnect in %.1fs", e, reconnect_delay)
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, 30.0)

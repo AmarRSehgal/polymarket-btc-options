@@ -53,6 +53,17 @@ for _k in ("mid", "model", "anchored"):
     for _ms in LADDER_MS:
         ARMS[f"maker_{_k}_{_ms}ms"] = ("treatment", f"maker_{_k} at {_ms}ms order latency, re-quoting every 50ms "
                                                    "(latency ladder).")
+# Book-skew arms (skew.py), added 2026-12-24. Each changes one thing in an existing arm,
+# so each is also compared with that arm, not only with the taker.
+SKEW_CONTROL = {"maker_micro": "maker_mid", "maker_anchored_pmskew": "maker_anchored",
+                "maker_anchored_spotskew": "maker_anchored", "maker_anchored_skew": "maker_anchored"}
+ARMS["maker_micro"] = ("treatment", "maker_mid, quoting around the Polymarket microprice (the mid pulled "
+                                    "toward the thinner side of the top three levels) instead of the mid.")
+ARMS["maker_anchored_pmskew"] = ("treatment", "maker_anchored, tilted by the Polymarket book: fair value "
+                                              "moves by microprice minus mid.")
+ARMS["maker_anchored_spotskew"] = ("treatment", "maker_anchored, with the BTC price moved by the imbalance of "
+                                                "Binance's top 20 levels before it is priced.")
+ARMS["maker_anchored_skew"] = ("treatment", "maker_anchored with both the Polymarket and the Binance book tilt.")
 ARMS = {k: (r, d + f" Phase {PHASE}: {PHASE_RULE.removeprefix('every maker ')}.") if k != "taker_v1" else (r, d)
         for k, (r, d) in ARMS.items()}
 
@@ -71,6 +82,8 @@ CAVEATS = [
     "and fills only when a real print reaches it; a cancel takes 0.4s and can still be filled meanwhile.",
     "Maker rebates are ignored and the taker pays the published fee, so the maker side is understated.",
     "Only prints on the websocket move the paper queue; hidden or cross-matched liquidity is not modelled.",
+    "The four book-skew arms joined on 2026-12-24 and are also compared with the arm each one modifies. "
+    "The spot tilt's coefficient was set once from a recording and is not re-fitted while the arm trades.",
     "One process, one laptop: windows lost to sleep or a network drop are lost for every arm at once, "
     "and windows on declared downtime days (automation/downtime.json) are not scored.",
 ]
@@ -149,6 +162,9 @@ def build() -> dict:
     per_window: dict[str, dict[int, float]] = {a: defaultdict(float) for a in ARMS}
     stats: dict[str, dict] = {a: defaultdict(float) for a in ARMS}
     markouts: dict[str, dict[str, list[float]]] = {a: defaultdict(list) for a in ARMS}
+    # 5s markout of every maker fill, split by whether the book leaned WITH the fill (we
+    # bought while it leaned up) or AGAINST it. Fills only carry skew from 2026-12-24.
+    leaned: dict[tuple, list[float]] = defaultdict(list)
 
     for f in read("fills.jsonl"):
         a, w = f["arm"], f["window_ts"]
@@ -166,6 +182,11 @@ def build() -> dict:
         for h, m in (f.get("markouts") or {}).items():
             if m is not None:
                 markouts[a][h].append(m)
+        m5 = (f.get("markouts") or {}).get("5")
+        for bk, feat in (("pm", "imb3"), ("spot", "imb20")):
+            x = ((f.get("skew") or {}).get(bk) or {}).get(feat)
+            if m5 is not None and x:
+                leaned[(bk, feat, "with" if s * x > 0 else "against")].append(m5)
 
     for t in read("taker_v1.jsonl"):
         w = t["window_ts"]
@@ -213,11 +234,9 @@ def build() -> dict:
         })
 
     comparisons = []
-    for a in ARMS:
-        if a == "taker_v1":
-            continue
-        both = sorted(ran[a] & ran["taker_v1"])
-        diff = [per_window[a].get(w, 0.0) - per_window["taker_v1"].get(w, 0.0) for w in both]
+    for a, control in [(a, "taker_v1") for a in ARMS if a != "taker_v1"] + list(SKEW_CONTROL.items()):
+        both = sorted(ran[a] & ran[control])
+        diff = [per_window[a].get(w, 0.0) - per_window[control].get(w, 0.0) for w in both]
         lo, hi = boot_mean_ci(diff)
         n = len(diff)
         if n < MIN_WINDOWS:
@@ -228,7 +247,7 @@ def build() -> dict:
             verdict = "worse"
         else:
             verdict = "indistinguishable"
-        comparisons.append({"treatment": a, "control": "taker_v1", "metric": "pnl_per_window",
+        comparisons.append({"treatment": a, "control": control, "metric": "pnl_per_window",
                             "diff": round(sum(diff) / n, 4) if n else None,
                             "ci": [round(lo, 4), round(hi, 4)] if n >= 2 else None, "verdict": verdict})
 
@@ -268,6 +287,11 @@ def build() -> dict:
         "headline": headline(min(len(ran[c["treatment"]] & ran["taker_v1"]) for c in comparisons)
                              if not decided else MIN_WINDOWS, arms, decided or comparisons),
         "arms": arms, "comparisons": comparisons, "daily": daily, "latency_curve": curve,
+        "skew_markouts": [{"book": bk, "feature": feat,
+                           **{side: {"fills": len(leaned[(bk, feat, side)]),
+                                     "markout_5s_c": round(sum(leaned[(bk, feat, side)]) / len(leaned[(bk, feat, side)]), 3)
+                                     if leaned[(bk, feat, side)] else None} for side in ("with", "against")}}
+                          for bk, feat in (("pm", "imb3"), ("spot", "imb20"))],
         "kill_criteria": KILL, "caveats": CAVEATS,
     }
 
@@ -284,7 +308,7 @@ def headline(n: int, arms: list[dict], comps: list[dict]) -> str:
     if n < MIN_WINDOWS:
         return (f"Collecting: {n} of {MIN_WINDOWS} settled windows before any arm is scored. "
                 "Numbers below are running totals, not results.")
-    comps = [c for c in comps if c["ci"]]
+    comps = [c for c in comps if c["ci"] and c["control"] == "taker_v1"]
     best = max(comps, key=lambda c: c["diff"] if c["diff"] is not None else -1e9)
     lo, hi = best["ci"]
     word = {"better": "beats", "worse": "trails", "indistinguishable": "cannot yet be told apart from"}[best["verdict"]]
@@ -306,7 +330,7 @@ def main():
         print(f"{r['name']:16} {r['fills']:>6} {r['size']:>7} {r['pnl']:>8.2f} {r['pnl_per_unit'] or 0:>9.4f} "
               f"[{ci[0]:+.4f},{ci[1]:+.4f}] {r['pnl_per_size_c'] or 0:>8.2f} {mk if mk is not None else '-':>6}")
     for c in doc["comparisons"]:
-        print(f"  {c['treatment']} - taker_v1: {c['diff']} {c['ci']} -> {c['verdict']}")
+        print(f"  {c['treatment']} - {c['control']}: {c['diff']} {c['ci']} -> {c['verdict']}")
     if a.output:
         out = Path(a.output)
         out.parent.mkdir(parents=True, exist_ok=True)

@@ -89,6 +89,47 @@ to settlement. When the day's budget is spent, `publish_ab.sh` scores and pushes
 next time the controller starts. Logs in `logs/paper_ab.log` and
 `logs/session.log`, data in `paper_data/`.
 
+## Book skew (added 2026-12-24)
+
+Does the shape of the order book say which way the next few seconds lean? Two books are
+read, at several depths (`skew.py`):
+
+- **the forecast's book**, Binance BTCUSDT, 20 levels a side every 100ms. BTC moves first,
+  so a lopsided book there means the price the model is fed is about to be stale.
+- **the instrument's book**, the Polymarket Up token, where a maker's adverse selection
+  comes from.
+
+Two standard measures per book: **imbalance** over the best k levels,
+`(bids - asks) / (bids + asks)`, and the **microprice**, the mid pulled toward the
+thinner side.
+
+It enters the experiment three ways, so the effect is measured, not assumed:
+
+1. **Recorded.** Every second both books' skew goes to `paper_data/skew.jsonl`, and every
+   maker fill carries the skew at the moment it filled. `research/skew_eval.py` fits each
+   feature's slope on the first half of a recording and scores it on the second half.
+2. **Reported.** `ab_report.py` publishes `skew_markouts`: the 5-second markout of every
+   maker fill, split by whether the book leaned with the fill or against it.
+3. **Traded, on paper.** Four arms, each changing one thing in an existing arm and
+   compared with that arm as well as with the taker:
+
+| arm | changes | in |
+|---|---|---|
+| `maker_micro` | quotes around the Polymarket microprice (top 3 levels), not the mid | `maker_mid` |
+| `maker_anchored_pmskew` | fair value moves by microprice minus mid | `maker_anchored` |
+| `maker_anchored_spotskew` | BTC is moved by `SPOT_BETA_BPS` x Binance top-20 imbalance before pricing | `maker_anchored` |
+| `maker_anchored_skew` | both tilts | `maker_anchored` |
+
+The Polymarket tilts have no fitted parameter. The spot tilt has one, `SPOT_BETA_BPS` in
+`skew.py`, set once from a recording and then held: an arm whose coefficient is re-fitted
+while it trades cannot be scored.
+
+    python3 skew.py --minutes 25 --out research/data/skew_spot.jsonl   # record the Binance book
+    python3 research/skew_eval.py research/data/skew_spot.jsonl        # what it predicted
+    python3 research/skew_eval.py paper_data/skew.jsonl                # both books, from the live session
+
+SPOT_CALIBRATION_PLACEHOLDER
+
 ## How It Works
 
 Every 5 minutes, Polymarket creates a new binary market: "Will BTC be higher or lower than the opening price at window close?" The Up token pays $1 if BTC finishes above the opening price, $0 otherwise. Down is the inverse.

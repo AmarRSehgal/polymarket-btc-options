@@ -6,6 +6,16 @@
     maker_model     rest quotes around N(d2)
     maker_anchored  rest quotes around the mid moved by the spot-implied change
 
+Book-skew arms (from 2026-12-24, skew.py), each against the arm it changes one thing in:
+
+    maker_micro             maker_mid, around the Polymarket microprice instead of the mid
+    maker_anchored_pmskew   maker_anchored, tilted by the Polymarket book (microprice - mid)
+    maker_anchored_spotskew maker_anchored, with BTC moved by the Binance book's imbalance
+    maker_anchored_skew     both tilts
+
+Every second the two books' skew is written to skew.jsonl, and every fill carries the
+skew at the moment it filled, so what skew predicts can be measured for all arms.
+
 Every maker reads BTC as a spread-weighted Binance + OKX mid (CompositeSpot); the
 taker keeps the Binance feed it was written against.
 
@@ -33,13 +43,14 @@ from clob_ws import MarketStream, TapeTrade
 import os
 
 from fairvalue import Anchor, CompositeSpot, prob_sigma_c
-from feed import BinanceBookTicker, OkxBBO
+from feed import BinanceBookTicker, BinanceDepth, OkxBBO
 from main import EdgeFinder
 from maker import UNWIND, MakerParams, close_quote, gate, phase3_mode, phase3_quotes
 from paper_venue import PaperVenue
 from polymarket import BINANCE_API, WINDOW_SECONDS, PolymarketClient
 from pricer import binary_call_price, twap_effective_seconds
 from simulator import Simulator
+from skew import SPOT_BETA_BPS, SPOT_DEPTH, PM_DEPTH, features, sorted_levels
 from sleepwatch import SleepWatch
 from vol import VolEstimator
 
@@ -87,8 +98,11 @@ def seed_vol(vol: VolEstimator):
 
 class MakerArm:
     def __init__(self, name: str, fv_kind: str, params: MakerParams, spot: str = "composite",
-                 latency_s: float = 0.4, step_every: int = 4):
+                 latency_s: float = 0.4, step_every: int = 4, pm_tilt: bool = False,
+                 spot_tilt: bool = False):
         self.name, self.fv_kind, self.p, self.spot = name, fv_kind, params, spot
+        self.pm_tilt, self.spot_tilt = pm_tilt, spot_tilt
+        self.ctx_pm: dict = {}
         self.latency_s, self.step_every = latency_s, step_every
         self.venue = PaperVenue(ack_s=latency_s, cancel_s=latency_s)
         self.anchor = Anchor()
@@ -107,6 +121,8 @@ class MakerArm:
     def fair_value(self, now: float, mid_c: float | None, model_p: float | None) -> float | None:
         if self.fv_kind == "mid":
             return mid_c
+        if self.fv_kind == "micro":
+            return self.ctx_pm.get(f"micro{PM_DEPTH}")
         if model_p is None:
             return None
         if self.fv_kind == "model":
@@ -114,13 +130,19 @@ class MakerArm:
         if mid_c is not None:
             self.anchor.update(now, mid_c / 100.0, model_p)
         v = self.anchor.value(model_p)
-        return None if v is None else v * 100.0
+        if v is None:
+            return None
+        micro = self.ctx_pm.get(f"micro{PM_DEPTH}")
+        tilt = micro - mid_c if self.pm_tilt and micro is not None and mid_c is not None else 0.0
+        return v * 100.0 + tilt
 
     def step(self, now: float, ctx: "Context"):
         book = ctx.stream.book
         self.venue.advance(now, book)
         comp = self.spot == "composite"
-        fv = self.fair_value(now, book.mid_c, ctx.model_p_comp if comp else ctx.model_p)
+        self.ctx_pm = ctx.pm_skew
+        model_p = ctx.model_p_skew if self.spot_tilt else ctx.model_p_comp if comp else ctx.model_p
+        fv = self.fair_value(now, book.mid_c, model_p)
         blocked = gate(now=now, window_ts=self.window_ts, strike_ok=ctx.strike > 0,
                        vol_ready=ctx.vol_ready, fv_c=fv, book_bid=book.best_bid,
                        book_ask=book.best_ask, book_updated=book.updated,
@@ -180,7 +202,7 @@ class MakerArm:
                    "remaining_s": self.window_ts + WINDOW_SECONDS - f.t,
                    "btc": ctx.spot_comp if self.spot == "composite" else ctx.bbo.mid, "strike": ctx.strike,
                    "model_p": ctx.model_p_comp if self.spot == "composite" else ctx.model_p,
-                   "markouts": {}}
+                   "skew": ctx.skew_row(), "markouts": {}}
             ctx.pending_markouts.append(row)
 
 
@@ -191,6 +213,10 @@ class Context:
         self.vol = VolEstimator(bar_interval=60.0, ewma_halflife=30)
         self.bbo.on_mid(lambda m, t: self.vol.on_trade(m, t))
         self.okx = OkxBBO()
+        self.depth = BinanceDepth()
+        self.pm_skew: dict = {}       # features of the Up-token book, in cents
+        self.spot_skew: dict = {}     # features of the Binance book
+        self.model_p_skew: float | None = None
         self.composite = CompositeSpot(("binance", "okx"))
         self.spot_comp = 0.0
         self.comp_updated = 0.0
@@ -210,19 +236,33 @@ class Context:
     def vol_ready(self) -> bool:
         return self.vol.bar_count >= self.vol.ewma_halflife
 
+    def skew_row(self) -> dict:
+        """Both books' skew now, as written to skew.jsonl and onto every fill."""
+        pm, sp = self.pm_skew, self.spot_skew
+        return {"pm": {k: pm.get(k) for k in ("mid", "imb1", "imb3", "imb5", "micro3")},
+                "spot": {k: sp.get(k) for k in ("mid", "imb1", "imb5", "imb20")}}
+
     def refresh_model(self, now: float):
+        book = self.stream.book if self.stream else None
+        self.pm_skew = features(sorted_levels(book.bids, True), sorted_levels(book.asks, False),
+                                (1, 3, 5)) if book and book.mid_c is not None else {}
+        self.spot_skew = features(self.depth.bids, self.depth.asks) if now - self.depth.updated < 1.0 else {}
         c = self.composite.value(now, {"binance": (self.bbo.mid, self.bbo.spread, self.bbo.updated),
                                        "okx": (self.okx.mid, self.okx.spread, self.okx.updated)})
         if c is not None:
             self.spot_comp, self.comp_updated = c, now
         if not (self.market and self.strike > 0 and self.bbo.mid > 0):
-            self.model_p = self.model_p_comp = None
+            self.model_p = self.model_p_comp = self.model_p_skew = None
             return
         remaining = self.market.window_ts + WINDOW_SECONDS - now
         t_eff = twap_effective_seconds(max(remaining, 0.0), self.market.twap_lookback)
         sigma = self.vol.annual_vol
         self.model_p = binary_call_price(self.bbo.mid, self.strike, t_eff, sigma)
         self.sigma_c = prob_sigma_c(self.bbo.mid, self.strike, t_eff, sigma, 5.0)
+        imb = self.spot_skew.get(f"imb{SPOT_DEPTH}")
+        # The same model, fed the BTC price the Binance book says it is leaning toward.
+        self.model_p_skew = (None if c is None or imb is None else binary_call_price(
+            c * (1.0 + SPOT_BETA_BPS * 1e-4 * imb), self.strike, t_eff, sigma))
         if c is None:
             self.model_p_comp = None
         else:
@@ -247,6 +287,10 @@ class PaperAB:
         for kind in ("mid", "model", "anchored"):
             for ms in LADDER_MS:
                 self.arms.append(MakerArm(f"maker_{kind}_{ms}ms", kind, p, latency_s=ms / 1000, step_every=1))
+        self.arms += [MakerArm("maker_micro", "micro", p),
+                      MakerArm("maker_anchored_pmskew", "anchored", p, pm_tilt=True),
+                      MakerArm("maker_anchored_spotskew", "anchored", p, spot_tilt=True),
+                      MakerArm("maker_anchored_skew", "anchored", p, pm_tilt=True, spot_tilt=True)]
         self.taker = EdgeFinder(bar_interval=60.0, ewma_halflife=30, bankroll=100.0,
                                 max_per_market=5.0, max_loss_per_window=2.0)
         self.taker.sim = LoggingSimulator(bankroll=100.0, max_exposure_per_market=5.0,
@@ -330,6 +374,9 @@ class PaperAB:
                     if arm.window_ts == ctx.market.window_ts and tick % arm.step_every == 0:
                         arm.step(now, ctx)
                 self._markouts(now)
+                if tick % 20 == 0 and ctx.pm_skew:            # once a second
+                    append("skew.jsonl", {"t": now, "window_ts": ctx.market.window_ts,
+                                          "model_p": ctx.model_p_comp, **ctx.skew_row()})
             await asyncio.sleep(STEP_S)
 
     def _on_wake(self, now: float, slept: float):
@@ -425,7 +472,7 @@ class PaperAB:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self._stop.set)
         tasks = [asyncio.create_task(c) for c in (
-            self.ctx.bbo.run(), self.ctx.okx.run(), self._windows(), self._decide(), self._settle(), self._status(), self._lag(),
+            self.ctx.bbo.run(), self.ctx.okx.run(), self.ctx.depth.run(), self._windows(), self._decide(), self._settle(), self._status(), self._lag(),
             self.taker.feed.run(), self.taker._poll_polymarket(), self.taker._settle_loop())]
         await self._stop.wait()
         log.info("stopping")
