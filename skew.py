@@ -22,15 +22,30 @@ and the paper A/B arms that use them are scored like every other arm.
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 Levels = list[tuple[float, float]]      # [(price, size)], best first
 
 DEPTHS = (1, 5, 20)
-PM_DEPTH = 3          # levels of the Up-token book behind the microprice the arms quote on
-SPOT_DEPTH = 20       # levels of the Binance book behind the spot tilt
-# Expected BTC move, in basis points over the next ~5s, per unit of Binance imbalance at
-# SPOT_DEPTH. Set from research/skew_eval.py and then held: an arm whose coefficient is
-# re-fitted while it trades cannot be scored. 0 switches the spot tilt off.
-SPOT_BETA_BPS = 0.0
+
+# Every skew setting lives in skew_config.json, read once at start by the session, the
+# report and the evaluator:
+#   target_horizon_s  the markout horizon the tilts are tuned for
+#   spot_depth        levels of the Binance book behind the spot tilt
+#   pm_depth          levels of the Up-token book behind the microprice
+#   spot_beta_bps     expected BTC move over the target horizon, in basis points per unit of
+#                     Binance imbalance; 0 switches the spot tilt off
+#   sensitivities     the ladder: each tilt runs at these multiples of its base setting
+#   calibrated        where spot_beta_bps came from (recording, date, fit)
+# Change spot_beta_bps only between phases: an arm whose coefficient moves while it
+# trades cannot be scored.
+CONFIG = json.loads((Path(__file__).resolve().parent / "skew_config.json").read_text())
+TARGET_HORIZON_S: int = CONFIG["target_horizon_s"]
+SPOT_DEPTH: int = CONFIG["spot_depth"]
+PM_DEPTH: int = CONFIG["pm_depth"]
+SPOT_BETA_BPS: float = CONFIG["spot_beta_bps"]
+SENSITIVITIES: tuple[float, ...] = tuple(CONFIG["sensitivities"])
 
 
 def _sum(levels: Levels, k: int) -> float:
@@ -68,7 +83,6 @@ def sorted_levels(book: dict, best_is_max: bool) -> Levels:
 if __name__ == "__main__":
     import argparse
     import asyncio
-    import json
     import time
 
     from feed import BinanceDepth

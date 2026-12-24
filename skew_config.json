@@ -1,0 +1,8 @@
+{
+  "target_horizon_s": 10,
+  "spot_depth": 20,
+  "pm_depth": 3,
+  "spot_beta_bps": 0.0,
+  "sensitivities": [0.5, 1.0, 2.0],
+  "calibrated": null
+}

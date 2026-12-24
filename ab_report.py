@@ -19,6 +19,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from skew import CONFIG as SKEW_CONFIG, SENSITIVITIES, TARGET_HORIZON_S
+
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PAPER_DATA") or HERE / "paper_data")   # point at an archive to re-score it
 PHASE = 3
@@ -64,6 +66,12 @@ ARMS["maker_anchored_pmskew"] = ("treatment", "maker_anchored, tilted by the Pol
 ARMS["maker_anchored_spotskew"] = ("treatment", "maker_anchored, with the BTC price moved by the imbalance of "
                                                 "Binance's top 20 levels before it is priced.")
 ARMS["maker_anchored_skew"] = ("treatment", "maker_anchored with both the Polymarket and the Binance book tilt.")
+# Sensitivity ladder: each single tilt at the other multiples in skew_config.json.
+for _t in ("pmskew", "spotskew"):
+    for _k in (k for k in SENSITIVITIES if k != 1.0):
+        _n = f"maker_anchored_{_t}_x{_k:g}"
+        ARMS[_n] = ("treatment", f"maker_anchored_{_t} at {_k:g}x sensitivity (sensitivity ladder).")
+        SKEW_CONTROL[_n] = "maker_anchored"
 ARMS = {k: (r, d + f" Phase {PHASE}: {PHASE_RULE.removeprefix('every maker ')}.") if k != "taker_v1" else (r, d)
         for k, (r, d) in ARMS.items()}
 
@@ -162,7 +170,7 @@ def build() -> dict:
     per_window: dict[str, dict[int, float]] = {a: defaultdict(float) for a in ARMS}
     stats: dict[str, dict] = {a: defaultdict(float) for a in ARMS}
     markouts: dict[str, dict[str, list[float]]] = {a: defaultdict(list) for a in ARMS}
-    # 5s markout of every maker fill, split by whether the book leaned WITH the fill (we
+    # 10s markout of every maker fill, split by whether the book leaned WITH the fill (we
     # bought while it leaned up) or AGAINST it. Fills only carry skew from 2026-12-24.
     leaned: dict[tuple, list[float]] = defaultdict(list)
 
@@ -182,7 +190,7 @@ def build() -> dict:
         for h, m in (f.get("markouts") or {}).items():
             if m is not None:
                 markouts[a][h].append(m)
-        m5 = (f.get("markouts") or {}).get("5")
+        m5 = (f.get("markouts") or {}).get(str(TARGET_HORIZON_S))   # fills before 12-24 have none
         for bk, feat in (("pm", "imb3"), ("spot", "imb20")):
             x = ((f.get("skew") or {}).get(bk) or {}).get(feat)
             if m5 is not None and x:
@@ -287,9 +295,17 @@ def build() -> dict:
         "headline": headline(min(len(ran[c["treatment"]] & ran["taker_v1"]) for c in comparisons)
                              if not decided else MIN_WINDOWS, arms, decided or comparisons),
         "arms": arms, "comparisons": comparisons, "daily": daily, "latency_curve": curve,
+        # One row per rung: how the markouts and the PnL move as the tilt is turned up.
+        "skew_config": SKEW_CONFIG,
+        "skew_sensitivity": [
+            {"tilt": t, "sensitivity": k, "arm": r["name"], "units": r["units"], "fills": r["fills"],
+             "pnl_per_unit": r["pnl_per_unit"], "pnl_per_unit_ci": r["pnl_per_unit_ci"],
+             "markouts_c": r["markouts_c"]}
+            for t in ("pmskew", "spotskew") for k in SENSITIVITIES
+            for r in [by_name[f"maker_anchored_{t}" + ("" if k == 1.0 else f"_x{k:g}")]]],
         "skew_markouts": [{"book": bk, "feature": feat,
                            **{side: {"fills": len(leaned[(bk, feat, side)]),
-                                     "markout_5s_c": round(sum(leaned[(bk, feat, side)]) / len(leaned[(bk, feat, side)]), 3)
+                                     "horizon_s": TARGET_HORIZON_S, "markout_c": round(sum(leaned[(bk, feat, side)]) / len(leaned[(bk, feat, side)]), 3)
                                      if leaned[(bk, feat, side)] else None} for side in ("with", "against")}}
                           for bk, feat in (("pm", "imb3"), ("spot", "imb20"))],
         "kill_criteria": KILL, "caveats": CAVEATS,

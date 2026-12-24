@@ -13,6 +13,9 @@ Book-skew arms (from 2026-12-24, skew.py), each against the arm it changes one t
     maker_anchored_spotskew maker_anchored, with BTC moved by the Binance book's imbalance
     maker_anchored_skew     both tilts
 
+The two single tilts also run at 0.5x and 2x sensitivity (..._x0.5, ..._x2), a ladder
+like the latency one: ab_report reads the markouts off each rung.
+
 Every second the two books' skew is written to skew.jsonl, and every fill carries the
 skew at the moment it filled, so what skew predicts can be measured for all arms.
 
@@ -50,7 +53,7 @@ from paper_venue import PaperVenue
 from polymarket import BINANCE_API, WINDOW_SECONDS, PolymarketClient
 from pricer import binary_call_price, twap_effective_seconds
 from simulator import Simulator
-from skew import SPOT_BETA_BPS, SPOT_DEPTH, PM_DEPTH, features, sorted_levels
+from skew import SENSITIVITIES, SPOT_BETA_BPS, SPOT_DEPTH, PM_DEPTH, features, sorted_levels
 from sleepwatch import SleepWatch
 from vol import VolEstimator
 
@@ -58,7 +61,7 @@ log = logging.getLogger("paper_ab")
 
 DATA = Path(os.environ.get("PAPER_DATA") or Path(__file__).resolve().parent / "paper_data")
 STEP_S = 0.05     # the latency-ladder arms step every tick; the original makers every 4th (0.2s)
-MARKOUT_S = (5, 30, 60)
+MARKOUT_S = (5, 10, 30, 60)    # 10s added 2026-12-24: the horizon the skew tilts are tuned for
 LADDER_MS = (0, 100, 200, 300, 400)   # 400ms is the original makers' latency
 
 
@@ -98,8 +101,9 @@ def seed_vol(vol: VolEstimator):
 
 class MakerArm:
     def __init__(self, name: str, fv_kind: str, params: MakerParams, spot: str = "composite",
-                 latency_s: float = 0.4, step_every: int = 4, pm_tilt: bool = False,
-                 spot_tilt: bool = False):
+                 latency_s: float = 0.4, step_every: int = 4, pm_tilt: float = 0.0,
+                 spot_tilt: float = 0.0):
+        """pm_tilt and spot_tilt are sensitivities: multiples of the base setting, 0 = off."""
         self.name, self.fv_kind, self.p, self.spot = name, fv_kind, params, spot
         self.pm_tilt, self.spot_tilt = pm_tilt, spot_tilt
         self.ctx_pm: dict = {}
@@ -134,14 +138,15 @@ class MakerArm:
             return None
         micro = self.ctx_pm.get(f"micro{PM_DEPTH}")
         tilt = micro - mid_c if self.pm_tilt and micro is not None and mid_c is not None else 0.0
-        return v * 100.0 + tilt
+        return v * 100.0 + self.pm_tilt * tilt
 
     def step(self, now: float, ctx: "Context"):
         book = ctx.stream.book
         self.venue.advance(now, book)
         comp = self.spot == "composite"
         self.ctx_pm = ctx.pm_skew
-        model_p = ctx.model_p_skew if self.spot_tilt else ctx.model_p_comp if comp else ctx.model_p
+        model_p = (ctx.model_p_skew.get(self.spot_tilt) if self.spot_tilt
+                   else ctx.model_p_comp if comp else ctx.model_p)
         fv = self.fair_value(now, book.mid_c, model_p)
         blocked = gate(now=now, window_ts=self.window_ts, strike_ok=ctx.strike > 0,
                        vol_ready=ctx.vol_ready, fv_c=fv, book_bid=book.best_bid,
@@ -216,7 +221,7 @@ class Context:
         self.depth = BinanceDepth()
         self.pm_skew: dict = {}       # features of the Up-token book, in cents
         self.spot_skew: dict = {}     # features of the Binance book
-        self.model_p_skew: float | None = None
+        self.model_p_skew: dict[float, float] = {}   # sensitivity -> model price at the leaned spot
         self.composite = CompositeSpot(("binance", "okx"))
         self.spot_comp = 0.0
         self.comp_updated = 0.0
@@ -252,7 +257,8 @@ class Context:
         if c is not None:
             self.spot_comp, self.comp_updated = c, now
         if not (self.market and self.strike > 0 and self.bbo.mid > 0):
-            self.model_p = self.model_p_comp = self.model_p_skew = None
+            self.model_p = self.model_p_comp = None
+            self.model_p_skew = {}
             return
         remaining = self.market.window_ts + WINDOW_SECONDS - now
         t_eff = twap_effective_seconds(max(remaining, 0.0), self.market.twap_lookback)
@@ -261,8 +267,9 @@ class Context:
         self.sigma_c = prob_sigma_c(self.bbo.mid, self.strike, t_eff, sigma, 5.0)
         imb = self.spot_skew.get(f"imb{SPOT_DEPTH}")
         # The same model, fed the BTC price the Binance book says it is leaning toward.
-        self.model_p_skew = (None if c is None or imb is None else binary_call_price(
-            c * (1.0 + SPOT_BETA_BPS * 1e-4 * imb), self.strike, t_eff, sigma))
+        self.model_p_skew = {} if c is None or imb is None else {
+            k: binary_call_price(c * (1.0 + k * SPOT_BETA_BPS * 1e-4 * imb), self.strike, t_eff, sigma)
+            for k in SENSITIVITIES}
         if c is None:
             self.model_p_comp = None
         else:
@@ -288,9 +295,11 @@ class PaperAB:
             for ms in LADDER_MS:
                 self.arms.append(MakerArm(f"maker_{kind}_{ms}ms", kind, p, latency_s=ms / 1000, step_every=1))
         self.arms += [MakerArm("maker_micro", "micro", p),
-                      MakerArm("maker_anchored_pmskew", "anchored", p, pm_tilt=True),
-                      MakerArm("maker_anchored_spotskew", "anchored", p, spot_tilt=True),
-                      MakerArm("maker_anchored_skew", "anchored", p, pm_tilt=True, spot_tilt=True)]
+                      MakerArm("maker_anchored_skew", "anchored", p, pm_tilt=1.0, spot_tilt=1.0)]
+        for k in SENSITIVITIES:
+            tag = "" if k == 1.0 else f"_x{k:g}"
+            self.arms += [MakerArm(f"maker_anchored_pmskew{tag}", "anchored", p, pm_tilt=k),
+                          MakerArm(f"maker_anchored_spotskew{tag}", "anchored", p, spot_tilt=k)]
         self.taker = EdgeFinder(bar_interval=60.0, ewma_halflife=30, bankroll=100.0,
                                 max_per_market=5.0, max_loss_per_window=2.0)
         self.taker.sim = LoggingSimulator(bankroll=100.0, max_exposure_per_market=5.0,

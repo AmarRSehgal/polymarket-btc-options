@@ -120,13 +120,34 @@ It enters the experiment three ways, so the effect is measured, not assumed:
 | `maker_anchored_spotskew` | BTC is moved by `SPOT_BETA_BPS` x Binance top-20 imbalance before pricing | `maker_anchored` |
 | `maker_anchored_skew` | both tilts | `maker_anchored` |
 
-The Polymarket tilts have no fitted parameter. The spot tilt has one, `SPOT_BETA_BPS` in
-`skew.py`, set once from a recording and then held: an arm whose coefficient is re-fitted
-while it trades cannot be scored.
+**Sensitivity is a dial, and it is tuned for the 10-second markout.** Each tilt is a
+multiple of a base setting. For the Polymarket book the base is microprice minus mid
+(no fitted parameter); for the Binance book it is `spot_beta_bps` x imbalance. The two
+single tilts also run at 0.5x and 2x (`..._x0.5`, `..._x2`), a ladder like the latency
+one, and `ab_report.py` publishes `skew_sensitivity`: fills, PnL per window and the
+5/10/30/60-second markouts on every rung.
+
+Everything adjustable is in `skew_config.json`:
+
+| key | meaning |
+|---|---|
+| `target_horizon_s` | the markout horizon the tilts are tuned for (10) |
+| `spot_beta_bps` | expected BTC move over that horizon, in bps per unit of Binance imbalance. 0 = off |
+| `sensitivities` | the ladder's multiples |
+| `spot_depth`, `pm_depth` | book levels behind each measure |
+| `calibrated` | where `spot_beta_bps` came from |
+
+Change `spot_beta_bps` only between phases: an arm whose coefficient moves while it
+trades cannot be scored.
 
     python3 skew.py --minutes 25 --out research/data/skew_spot.jsonl   # record the Binance book
     python3 research/skew_eval.py research/data/skew_spot.jsonl        # what it predicted
     python3 research/skew_eval.py paper_data/skew.jsonl                # both books, from the live session
+
+The evaluator ends with the tuning view: the dial set at the 10-second fit, and at
+fractions and multiples of it, scored out of sample at 1, 5, 10, 30 and 60 seconds, with
+each horizon's own best fit underneath. A dial tuned for 10s over-reacts at 1s if the
+effect builds slowly and under-reacts if it is all in the first second.
 
 SPOT_CALIBRATION_PLACEHOLDER
 

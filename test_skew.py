@@ -48,7 +48,7 @@ def test_micro_arm_quotes_around_the_microprice():
 
 def test_pm_tilt_moves_anchored_fair_value_by_microprice_minus_mid():
     plain = MakerArm("a", "anchored", MakerParams())
-    tilted = MakerArm("b", "anchored", MakerParams(), pm_tilt=True)
+    tilted = MakerArm("b", "anchored", MakerParams(), pm_tilt=1.0)
     tilted.ctx_pm = {f"micro{PM_DEPTH}": 50.4}
     assert _seeded(tilted) - _seeded(plain) == pytest.approx(0.4)
 
