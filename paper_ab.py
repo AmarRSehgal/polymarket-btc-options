@@ -63,6 +63,7 @@ DATA = Path(os.environ.get("PAPER_DATA") or Path(__file__).resolve().parent / "p
 STEP_S = 0.05     # the latency-ladder arms step every tick; the original makers every 4th (0.2s)
 MARKOUT_S = (5, 10, 30, 60)    # 10s added 2026-12-24: the horizon the skew tilts are tuned for
 LADDER_MS = (0, 100, 200, 300, 400)   # 400ms is the original makers' latency
+BOOK_LEVELS = 10    # levels a side written to skew.jsonl each second
 
 
 def append(name: str, row: dict):
@@ -325,6 +326,8 @@ class PaperAB:
 
     def _on_trade(self, tr: TapeTrade):
         self.ctx.window_volume += tr.size
+        append("tape.jsonl", {"t": tr.t, "window_ts": self.ctx.market.window_ts if self.ctx.market else None,
+                              "side": tr.taker_side, "price_c": tr.price_c, "size": tr.size})
         for arm in self.arms:
             arm.on_trade(tr, self.ctx)
 
@@ -384,8 +387,14 @@ class PaperAB:
                         arm.step(now, ctx)
                 self._markouts(now)
                 if tick % 20 == 0 and ctx.pm_skew:            # once a second
+                    # The skew summary plus the book itself, ten levels a side, so queue
+                    # position and the size behind any price can be studied offline
+                    # (with tape.jsonl, which has every print).
+                    b = ctx.stream.book
                     append("skew.jsonl", {"t": now, "window_ts": ctx.market.window_ts,
-                                          "model_p": ctx.model_p_comp, **ctx.skew_row()})
+                                          "model_p": ctx.model_p_comp, **ctx.skew_row(),
+                                          "bids": sorted_levels(b.bids, True)[:BOOK_LEVELS],
+                                          "asks": sorted_levels(b.asks, False)[:BOOK_LEVELS]})
             await asyncio.sleep(STEP_S)
 
     def _on_wake(self, now: float, slept: float):
