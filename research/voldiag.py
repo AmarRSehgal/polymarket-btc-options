@@ -31,9 +31,9 @@ import click
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+from polymarket import BINANCE_API  # noqa: E402
 from vol import MINUTES_PER_YEAR, VolEstimator  # noqa: E402
 
-BINANCE_API = "https://api.binance.com"
 WINDOW_MINUTES = 5
 
 

@@ -72,7 +72,7 @@ def test_full_inventory_stops_adding():
 
 def test_gate_order_and_pull_before_close():
     kw = dict(strike_ok=True, vol_ready=True, fv_c=50.0, book_bid=49, book_ask=51,
-              binance_updated=1000.0, uses_binance=True, p=P)
+              spot_updated=1000.0, p=P)
     assert gate(now=1000.0, window_ts=900, book_updated=1000.0, **kw) is None
     assert gate(now=1000.0, window_ts=995, book_updated=1000.0, **kw) == "early_window"
     assert gate(now=1000.0, window_ts=1000 - 300 + 30, book_updated=1000.0, **kw) == "late_window"

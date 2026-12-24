@@ -84,7 +84,7 @@ class Arms:
 
 
 def publish(day: str):
-    r = subprocess.run(PUBLISH, cwd=HERE, env={**os.environ, "AB_DATE": day}, capture_output=True, text=True)
+    r = subprocess.run(PUBLISH, cwd=HERE, capture_output=True, text=True)
     log(f"publish {day}: exit {r.returncode} {r.stdout.strip()[-200:]}")
 
 

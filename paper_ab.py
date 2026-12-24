@@ -1,4 +1,4 @@
-"""Headless paper A/B: the original taker against three passive makers, same windows.
+"""Headless paper A/B: the original taker against passive makers, same windows.
 
     taker_v1        main.py's EdgeFinder + Simulator, unchanged: REST poll every
                     3s, buy the ask when model > ask + fee. The control.
@@ -6,26 +6,22 @@
     maker_model     rest quotes around N(d2)
     maker_anchored  rest quotes around the mid moved by the spot-implied change
 
-Book-skew arms (from 2026-12-24, skew.py), each against the arm it changes one thing in:
+Each maker also runs on a latency ladder (maker_<kind>_<ms>ms). Book-skew arms
+(skew.py), each against the arm it changes one thing in:
 
     maker_micro             maker_mid, around the Polymarket microprice instead of the mid
     maker_anchored_pmskew   maker_anchored, tilted by the Polymarket book (microprice - mid)
     maker_anchored_spotskew maker_anchored, with BTC moved by the Binance book's imbalance
     maker_anchored_skew     both tilts
 
-The two single tilts also run at 0.5x and 2x sensitivity (..._x0.5, ..._x2), a ladder
-like the latency one: ab_report reads the markouts off each rung.
+The two single tilts also run at the other sensitivities in skew_config.json (..._x0.5, ..._x2).
 
-Every second the two books' skew is written to skew.jsonl, and every fill carries the
-skew at the moment it filled, so what skew predicts can be measured for all arms.
-
-Every maker reads BTC as a spread-weighted Binance + OKX mid (CompositeSpot); the
-taker keeps the Binance feed it was written against.
-
-All four run in one process over the same windows, so a quiet hour or a feed
-outage hits every arm at once. The three makers share one websocket, one book,
-one tape and one Binance feed and differ only in fair value. Everything is
-appended to paper_data/*.jsonl; ab_report.py turns it into the comparison.
+One process, so a quiet hour or a feed outage hits every arm at once. The makers
+share one market websocket, one book, one tape and one spot composite (Binance +
+OKX) and differ only in fair value and latency; the taker keeps the Binance feed
+it was written against. Everything is appended to paper_data/*.jsonl -- every
+fill with its markouts and the book skew at the fill, every print (tape.jsonl),
+and the book once a second (skew.jsonl); ab_report.py turns it into the comparison.
 
     env -u PYTHONPATH /opt/local/bin/python3.13 paper_ab.py
 """
@@ -34,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import signal
 import time
 from collections import Counter
@@ -43,8 +40,6 @@ from pathlib import Path
 import requests
 
 from clob_ws import MarketStream, TapeTrade
-import os
-
 from fairvalue import Anchor, CompositeSpot, prob_sigma_c
 from feed import BinanceBookTicker, BinanceDepth, OkxBBO
 from main import EdgeFinder
@@ -101,11 +96,10 @@ def seed_vol(vol: VolEstimator):
 
 
 class MakerArm:
-    def __init__(self, name: str, fv_kind: str, params: MakerParams, spot: str = "composite",
-                 latency_s: float = 0.4, step_every: int = 4, pm_tilt: float = 0.0,
-                 spot_tilt: float = 0.0):
+    def __init__(self, name: str, fv_kind: str, params: MakerParams, latency_s: float = 0.4,
+                 step_every: int = 4, pm_tilt: float = 0.0, spot_tilt: float = 0.0):
         """pm_tilt and spot_tilt are sensitivities: multiples of the base setting, 0 = off."""
-        self.name, self.fv_kind, self.p, self.spot = name, fv_kind, params, spot
+        self.name, self.fv_kind, self.p = name, fv_kind, params
         self.pm_tilt, self.spot_tilt = pm_tilt, spot_tilt
         self.ctx_pm: dict = {}
         self.latency_s, self.step_every = latency_s, step_every
@@ -144,16 +138,13 @@ class MakerArm:
     def step(self, now: float, ctx: "Context"):
         book = ctx.stream.book
         self.venue.advance(now, book)
-        comp = self.spot == "composite"
         self.ctx_pm = ctx.pm_skew
-        model_p = (ctx.model_p_skew.get(self.spot_tilt) if self.spot_tilt
-                   else ctx.model_p_comp if comp else ctx.model_p)
+        model_p = ctx.model_p_skew.get(self.spot_tilt) if self.spot_tilt else ctx.model_p_comp
         fv = self.fair_value(now, book.mid_c, model_p)
         blocked = gate(now=now, window_ts=self.window_ts, strike_ok=ctx.strike > 0,
                        vol_ready=ctx.vol_ready, fv_c=fv, book_bid=book.best_bid,
                        book_ask=book.best_ask, book_updated=book.updated,
-                       binance_updated=ctx.comp_updated if comp else ctx.bbo.updated,
-                       uses_binance=True, p=self.p)
+                       spot_updated=ctx.comp_updated, p=self.p)
         self.gates[blocked or "quoting"] += 1
         remaining = self.window_ts + WINDOW_SECONDS - now
         rate = ctx.vol_rate or ctx.window_volume / max(now - self.window_ts, 1.0)
@@ -170,7 +161,7 @@ class MakerArm:
                     return
             self.venue.cancel_all(now)
             return
-        bid, ask = phase3_quotes(fv, ctx.sigma_c_comp if comp else ctx.sigma_c, self.position,
+        bid, ask = phase3_quotes(fv, ctx.sigma_c_comp, self.position,
                                  book.best_bid, book.best_ask, self.p, self.mode)
         self.gates["mode_" + self.mode] += 1
         self._reconcile(now, (bid, ask), fv)
@@ -206,8 +197,7 @@ class MakerArm:
                    "fv_at_place_c": f.fv_at_place_c, "age_s": f.t - f.placed_t,
                    "mid_c": ctx.stream.book.mid_c, "position": self.position,
                    "remaining_s": self.window_ts + WINDOW_SECONDS - f.t,
-                   "btc": ctx.spot_comp if self.spot == "composite" else ctx.bbo.mid, "strike": ctx.strike,
-                   "model_p": ctx.model_p_comp if self.spot == "composite" else ctx.model_p,
+                   "btc": ctx.spot_comp, "strike": ctx.strike, "model_p": ctx.model_p_comp,
                    "skew": ctx.skew_row(), "markouts": {}}
             ctx.pending_markouts.append(row)
 
@@ -231,8 +221,6 @@ class Context:
         self.stream: MarketStream | None = None
         self.market = None
         self.strike = 0.0
-        self.model_p: float | None = None
-        self.sigma_c = 0.0
         self.pending_markouts: list[dict] = []
         self.window_volume = 0.0      # shares printed this window, both tokens in Up terms
         self.vol_rate = 0.0           # shares per second, averaged over completed windows
@@ -258,14 +246,12 @@ class Context:
         if c is not None:
             self.spot_comp, self.comp_updated = c, now
         if not (self.market and self.strike > 0 and self.bbo.mid > 0):
-            self.model_p = self.model_p_comp = None
+            self.model_p_comp = None
             self.model_p_skew = {}
             return
         remaining = self.market.window_ts + WINDOW_SECONDS - now
         t_eff = twap_effective_seconds(max(remaining, 0.0), self.market.twap_lookback)
         sigma = self.vol.annual_vol
-        self.model_p = binary_call_price(self.bbo.mid, self.strike, t_eff, sigma)
-        self.sigma_c = prob_sigma_c(self.bbo.mid, self.strike, t_eff, sigma, 5.0)
         imb = self.spot_skew.get(f"imb{SPOT_DEPTH}")
         # The same model, fed the BTC price the Binance book says it is leaning toward.
         self.model_p_skew = {} if c is None or imb is None else {
@@ -286,7 +272,6 @@ class PaperAB:
         # Phases 1 and 2 are archived under archive/.
         p = MakerParams()
         p.check()
-        self.params = p
         self.ctx = Context()
         self.arms = [MakerArm("maker_mid", "mid", p), MakerArm("maker_model", "model", p),
                      MakerArm("maker_anchored", "anchored", p)]
@@ -312,7 +297,6 @@ class PaperAB:
                                         and time.time() >= self._resume_at)
         self.watch = SleepWatch()
         self.lag_max = 0.0
-        self.drops = 0
         self._stop = asyncio.Event()
         self._load_unsettled()
 
@@ -490,7 +474,8 @@ class PaperAB:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self._stop.set)
         tasks = [asyncio.create_task(c) for c in (
-            self.ctx.bbo.run(), self.ctx.okx.run(), self.ctx.depth.run(), self._windows(), self._decide(), self._settle(), self._status(), self._lag(),
+            self.ctx.bbo.run(), self.ctx.okx.run(), self.ctx.depth.run(), self._windows(), self._decide(),
+            self._settle(), self._status(), self._lag(),
             self.taker.feed.run(), self.taker._poll_polymarket(), self.taker._settle_loop())]
         await self._stop.wait()
         log.info("stopping")

@@ -1,19 +1,41 @@
-"""Lightweight Binance BTCUSDT spot trade stream (futures optional).
+"""Spot reference feeds: Binance trades, Binance and OKX top of book, Binance depth.
 
-Connects to the aggTrade websocket and dispatches Trade objects to callbacks.
-Reconnects automatically on disconnect.
+Public websockets, no key. Each reconnects with capped exponential backoff.
 """
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 
 import websockets
 
 logger = logging.getLogger(__name__)
 
-BINANCE_WS_SPOT = "wss://data-stream.binance.vision/ws/btcusdt@aggTrade"
-BINANCE_WS_FUTURES = "wss://fstream.binance.com/ws/btcusdt@aggTrade"
+# data-stream.binance.vision is Binance's market-data mirror; binance.com refuses US IPs (451).
+# PAID, off: a colocated box (AWS ap-northeast-1 for Binance) would cut the ~100-200ms this
+# laptop sees to single-digit ms; the latency ladder in ab_report prices what that is worth.
+BINANCE_WS = "wss://data-stream.binance.vision/ws/btcusdt@"
+OKX_WS = "wss://ws.okx.com:8443/ws/v5/public"
+
+
+async def _stream(url: str, on_message, subscribe: dict | None = None, **connect_kw):
+    delay = 1.0
+    while True:
+        try:
+            async with websockets.connect(url, ping_interval=20, ping_timeout=10, **connect_kw) as ws:
+                if subscribe:
+                    await ws.send(json.dumps(subscribe))
+                logger.info("Connected to %s", url)
+                delay = 1.0
+                async for raw in ws:
+                    on_message(json.loads(raw))
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logger.error("%s disconnected: %s. Reconnect in %.1fs", url, e, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
 
 
 @dataclass
@@ -25,46 +47,21 @@ class Trade:
 
 
 class BinanceFeed:
-    def __init__(self, use_futures: bool = False):
-        self._url = BINANCE_WS_FUTURES if use_futures else BINANCE_WS_SPOT
+    """BTCUSDT aggTrade stream, dispatched to callbacks. The taker's feed."""
+
+    def __init__(self):
         self._callbacks: list = []
-        self._running = False
 
     def on_trade(self, callback):
         self._callbacks.append(callback)
 
+    def _on(self, msg: dict):
+        trade = Trade(price=float(msg["p"]), qty=float(msg["q"]), ts=msg["T"] / 1000.0, is_buyer_maker=msg["m"])
+        for cb in self._callbacks:
+            cb(trade)
+
     async def run(self):
-        self._running = True
-        reconnect_delay = 1.0
-        while self._running:
-            try:
-                async with websockets.connect(
-                    self._url, ping_interval=20, ping_timeout=10
-                ) as ws:
-                    logger.info("Connected to %s", self._url)
-                    reconnect_delay = 1.0
-                    async for raw in ws:
-                        msg = json.loads(raw)
-                        trade = Trade(
-                            price=float(msg["p"]),
-                            qty=float(msg["q"]),
-                            ts=msg["T"] / 1000.0,
-                            is_buyer_maker=msg["m"],
-                        )
-                        for cb in self._callbacks:
-                            cb(trade)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Feed disconnected: %s. Reconnect in %.1fs", e, reconnect_delay)
-                await asyncio.sleep(reconnect_delay)
-                reconnect_delay = min(reconnect_delay * 2, 30.0)
-
-    def stop(self):
-        self._running = False
-
-
-BINANCE_WS_BOOK = "wss://data-stream.binance.vision/ws/btcusdt@bookTicker"
+        await _stream(BINANCE_WS + "aggTrade", self._on)
 
 
 class BinanceBookTicker:
@@ -75,10 +72,8 @@ class BinanceBookTicker:
     The spot bookTicker stream carries no event time, so `updated` is local receipt.
     """
 
-    def __init__(self, url: str = BINANCE_WS_BOOK):
-        self._url = url
+    def __init__(self):
         self._callbacks: list = []
-        self._running = False
         self.mid = 0.0
         self.spread = 0.0
         self.updated = 0.0
@@ -86,103 +81,51 @@ class BinanceBookTicker:
     def on_mid(self, callback):
         self._callbacks.append(callback)
 
+    def _on(self, msg: dict):
+        bid, ask = float(msg["b"]), float(msg["a"])
+        self.mid, self.spread = (bid + ask) / 2.0, ask - bid
+        self.updated = time.time()
+        for cb in self._callbacks:
+            cb(self.mid, self.updated)
+
     async def run(self):
-        import time
-        self._running = True
-        reconnect_delay = 1.0
-        while self._running:
-            try:
-                async with websockets.connect(self._url, ping_interval=20, ping_timeout=10, max_queue=None) as ws:
-                    logger.info("Connected to %s", self._url)
-                    reconnect_delay = 1.0
-                    async for raw in ws:
-                        msg = json.loads(raw)
-                        bid, ask = float(msg["b"]), float(msg["a"])
-                        self.mid, self.spread = (bid + ask) / 2.0, ask - bid
-                        self.updated = time.time()
-                        for cb in self._callbacks:
-                            cb(self.mid, self.updated)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Book feed disconnected: %s. Reconnect in %.1fs", e, reconnect_delay)
-                await asyncio.sleep(reconnect_delay)
-                reconnect_delay = min(reconnect_delay * 2, 30.0)
-
-    def stop(self):
-        self._running = False
-
-
-OKX_WS = "wss://ws.okx.com:8443/ws/v5/public"
+        await _stream(BINANCE_WS + "bookTicker", self._on, max_queue=None)
 
 
 class OkxBBO:
     """OKX BTC-USDT top of book (`bbo-tbt`, tick by tick), same shape as BinanceBookTicker."""
 
-    def __init__(self, inst: str = "BTC-USDT"):
-        self.inst = inst
+    def __init__(self):
         self.mid = 0.0
         self.spread = 0.0
         self.updated = 0.0
-        self._running = False
+
+    def _on(self, msg: dict):
+        for d in msg.get("data") or ():
+            if not d.get("bids") or not d.get("asks"):
+                continue
+            bid, ask = float(d["bids"][0][0]), float(d["asks"][0][0])
+            self.mid, self.spread = (bid + ask) / 2.0, ask - bid
+            self.updated = time.time()
 
     async def run(self):
-        import time
-        self._running = True
-        reconnect_delay = 1.0
-        while self._running:
-            try:
-                async with websockets.connect(OKX_WS, ping_interval=20, ping_timeout=10, max_queue=None) as ws:
-                    await ws.send(json.dumps({"op": "subscribe",
-                                              "args": [{"channel": "bbo-tbt", "instId": self.inst}]}))
-                    logger.info("Connected to %s %s", OKX_WS, self.inst)
-                    reconnect_delay = 1.0
-                    async for raw in ws:
-                        for d in json.loads(raw).get("data") or ():
-                            if not d.get("bids") or not d.get("asks"):
-                                continue
-                            bid, ask = float(d["bids"][0][0]), float(d["asks"][0][0])
-                            self.mid, self.spread = (bid + ask) / 2.0, ask - bid
-                            self.updated = time.time()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("OKX feed disconnected: %s. Reconnect in %.1fs", e, reconnect_delay)
-                await asyncio.sleep(reconnect_delay)
-                reconnect_delay = min(reconnect_delay * 2, 30.0)
-
-    def stop(self):
-        self._running = False
-
-
-BINANCE_WS_DEPTH = "wss://data-stream.binance.vision/ws/btcusdt@depth20@100ms"
+        await _stream(OKX_WS, self._on, {"op": "subscribe", "args": [{"channel": "bbo-tbt", "instId": "BTC-USDT"}]},
+                      max_queue=None)
 
 
 class BinanceDepth:
-    """Top 20 levels of the BTCUSDT book, pushed whole every 100ms. Read by skew.py."""
+    """Top 20 levels of a Binance spot book, pushed whole every 100ms. Read by skew.py."""
 
-    def __init__(self, url: str = BINANCE_WS_DEPTH):
-        self._url = url
+    def __init__(self, symbol: str = "btcusdt"):
+        self._url = f"wss://data-stream.binance.vision/ws/{symbol}@depth20@100ms"
         self.bids: list[tuple[float, float]] = []
         self.asks: list[tuple[float, float]] = []
         self.updated = 0.0
 
+    def _on(self, msg: dict):
+        self.bids = [(float(p), float(q)) for p, q in msg["bids"]]
+        self.asks = [(float(p), float(q)) for p, q in msg["asks"]]
+        self.updated = time.time()
+
     async def run(self):
-        import time
-        reconnect_delay = 1.0
-        while True:
-            try:
-                async with websockets.connect(self._url, ping_interval=20, ping_timeout=10, max_queue=None) as ws:
-                    logger.info("Connected to %s", self._url)
-                    reconnect_delay = 1.0
-                    async for raw in ws:
-                        msg = json.loads(raw)
-                        self.bids = [(float(p), float(q)) for p, q in msg["bids"]]
-                        self.asks = [(float(p), float(q)) for p, q in msg["asks"]]
-                        self.updated = time.time()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Depth feed disconnected: %s. Reconnect in %.1fs", e, reconnect_delay)
-                await asyncio.sleep(reconnect_delay)
-                reconnect_delay = min(reconnect_delay * 2, 30.0)
+        await _stream(self._url, self._on, max_queue=None)

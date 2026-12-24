@@ -688,7 +688,7 @@ committing stays a human step. Mechanism and gotchas:
 ## Testing
 
 ```bash
-env -u PYTHONPATH /opt/local/bin/python3.13 -m pytest                  # 60 tests (pricing, payload, maker)
+env -u PYTHONPATH /opt/local/bin/python3.13 -m pytest                  # 78 tests
 ```
 
 ## Research tooling
@@ -711,3 +711,80 @@ python3 research/backtest.py --constant-vol 0.31
 python3 research/collect.py --minutes 30 --out research/data/run.jsonl
 python3 research/evaluate.py research/data/run.jsonl
 ```
+
+## Report additions (2026-12-24)
+
+`ab_report.py` now also publishes, per maker arm: `decomposition` (dollars: `spread` = mid at fill
+minus price, `adverse` = mid move over the next 5s, `carry` = 5s mid to settlement, `unattributed` =
+fills with no mid or markout; the four sum to `pnl`), `inventory` (time-weighted `mean_abs`,
+`max_abs`, `time_at_limit`, `settled_abs` shares held into settlement) and `fill_stats` (`per_unit`,
+`median_age_s`, `tactics`, `tape_share`). Per comparison: `p_value`, `mde` (smallest difference the
+sample could detect at 5%/80%) and `sessions_to_detect`. Top level: `multiple_comparisons`
+(34 tests against shared controls, Bonferroni survivors) and `quote_uptime` (last runner process
+only, from `status.json`). The report refuses to write when there are no settled windows and
+replaces its output atomically. Daily PnL is now summed exactly and rounded once (it was rounded
+cumulatively, which drifted by up to a few cents).
+
+The daily monitor (`generate_web_monitor.py`) had failed since 2026-11-02 for two reasons, both
+fixed: `research/*.py` called `api.binance.com` (HTTP 451 from US IPs; now `polymarket.BINANCE_API`,
+the mirror the live feed uses) and Polymarket retired Data API v1 (HTTP 410; trades now come from
+`/v2/trades`, `condition=` filter, cursor paging, `token_id` field). Errors name the dead upstream.
+
+## Data sources
+
+Free and in use: Binance market-data mirror (REST + websocket, keyless), OKX public websocket,
+Polymarket Gamma / CLOB / Data API v2 (keyless). Free, not yet used: Deribit
+`public/get_volatility_index_data` (DVOL, keyless, 1-minute bars). Free, needs signup: Polygon RPC
+(Alchemy, QuickNode) for on-chain fills.
+
+Paid, switched off (prices from each vendor's own page, checked 2026-12-24):
+
+| source | what it adds | cost | how to enable |
+|---|---|---|---|
+| Chainlink Data Streams | the settlement feed itself; removes the 1.7% of windows the Binance TWAP proxy gets wrong and makes the last 60s priceable | from $150/month per feed, no free tier; that the BTC TWAP stream is purchasable is unverified | new client behind `PolymarketClient.get_strike` |
+| Tardis.dev | tick L2 + trades for Binance, OKX, Coinbase, Deribit and Polymarket (since 2026-05-25): backtests the makers on months of book instead of days of own recording | Solo spot $900/month, $300 minimum order | loader in `research/` |
+| PolyOrderbooks / PolymarketData | Polymarket book history only | $19-49/month; $49-360/month | loader in `research/` |
+| Block Scholes / Laevitas | short-dated BTC implied vol for sigma | GBP 499/month; $500/month per seat with API | `pricer.binary_call_price` sigma |
+| AWS VPS | order latency; the ladder says 0ms vs 400ms is worth about $0.26 per window for `maker_anchored` | c7i.large about $77/month in eu-west-2 (Polymarket's gateway region per its PrivateLink doc; matching location unverified) | run `paper_ab.py` there |
+| Kaiko | consolidated L2 | from $2,000/month, quote only | not planned |
+
+## Future work
+
+Each item: what, why, how, done when.
+
+1. **Order placement, agreed plan.** (1) Done: book + tape recorder (`skew.jsonl` ten levels a side
+   each second, `tape.jsonl` every print). (2) After about a week of data, an offline study in
+   `research/`: fill probability by queue ahead, markout by size resting behind a price, and wall
+   persistence; read first Moallemi & Yuan (value of queue position), Huang-Lehalle-Rosenbaum
+   (queue-reactive model), Cont-Stoikov-Talreja. Done when each has a table with n and a CI.
+   (3) Two paper arms: support credit (edge discount for size resting behind our price), and never
+   step in front of nothing. (4) Utility-scored ladder: per level, utility = fill probability x
+   (edge - expected post-fill markout); best level per band per side, a switching cost for forfeited
+   queue, joint scoring of levels, size by support. Arms change only between phases.
+2. **Re-fit the skew coefficient.** After a week of sessions run
+   `research/skew_eval.py paper_data/skew.jsonl`; change `spot_beta_bps` in `skew_config.json` only
+   if the 10s out-of-sample R2 beats the current 0.30 setting, and only between phases.
+3. **Recorder limit at extreme prices (known, not fixed).** `clob_ws.to_cents` keys levels in
+   integer cents; below 4% / above 96% the venue ticks in tenths of a cent, so levels collapse and a
+   bid can show at price 0 (seen in `skew.jsonl`). Fix by keying in tenths of a cent in `UpBook`
+   and the recorder; it changes the recorded row format, so do it at a phase boundary. Done when no
+   recorded level is 0 or 100.
+4. **Research modules planned, not built** (all offline, free data): tape order-flow imbalance vs
+   the next 5/10/30s mid move (reuse `skew_eval.evaluate` on `tape.jsonl`); spread, depth and
+   one-sided-book share by price and time to expiry (`quote_uptime` shows `book_one_sided` is the
+   main blocker); markout by time-to-expiry, price band and tactic from `fills.jsonl`; Deribit DVOL
+   vs the EWMA as a forecast of the next five minutes' realised vol. Each is done when it prints a
+   table with sample size, baseline and t-stat or CI, whatever the answer.
+5. **Not measured: loop latency and true fill rate.** Only `loop_lag_max_s` of the last 30s is
+   kept, and placed orders are not logged, so latency percentiles and fills per quote cannot be
+   computed. Needs a new recorder file (orders placed/cancelled, per-tick lag) in `paper_ab.py` at
+   a phase boundary.
+6. **Cross-venue lead-lag and counterparty study.** Record Binance / OKX / Coinbase ticks to
+   measure which leads; classify the wallets on the other side of paper fills from Data API v2
+   `proxy_wallet`. Not started.
+7. **README.** The sections above the A/B still carry the long September narrative; cut to the
+   result tables. `~/personal/CLAUDE.md` describes this repo as of the taker only.
+8. **Owner's call.** `publish_ab.sh` and `run_daily.sh` exit 0 after a failed run (they notify
+   instead), so launchd shows success; the monitor's v2 paging has no unit test yet; the feed
+   classes now share one reconnect loop (`feed._stream`), smoke-tested for 50s on live public data
+   only.

@@ -7,7 +7,7 @@ points per 5-minute window), so "compare the model against the market price at
 time t" was really comparing a live BTC price against a market print up to 60
 seconds stale. That manufactures edge out of nothing. See README.
 
-This version uses `data-api.polymarket.com/trades`, which returns every fill
+This version uses `data-api.polymarket.com/v2/trades`, which returns every fill
 with a 1-second timestamp, and reconstructs a tradeable book from them:
 
     BUY  on Up at p    -> someone lifted the Up ask   -> ask_up = p
@@ -41,43 +41,47 @@ import click
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+from polymarket import BINANCE_API  # noqa: E402
 from pricer import binary_call_price, taker_fee_per_share, twap_effective_seconds  # noqa: E402
 from vol import VolEstimator  # noqa: E402
 
 GAMMA_API = "https://gamma-api.polymarket.com"
 CLOB_API = "https://clob.polymarket.com"
-DATA_API = "https://data-api.polymarket.com"
-BINANCE_API = "https://api.binance.com"
+DATA_API = "https://data-api.polymarket.com/v2"   # v1 was retired (HTTP 410) in 2026-11
 WINDOW_SECONDS = 300
 
 DEFAULT_CACHE = pathlib.Path(__file__).resolve().parent / "data" / "backtest_cache.json"
 
 
 async def _get(session, url, params, retries=3):
+    """The JSON body, or None after `retries` failures -- with the last failure on stderr."""
+    why = ""
     for _ in range(retries):
         try:
             async with session.get(url, params=params,
                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
                 if r.status == 200:
                     return await r.json()
-        except Exception:
-            pass
+                why = f"HTTP {r.status}"
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            why = repr(e)
         await asyncio.sleep(0.5)
+    print(f"{url}: {why}", file=sys.stderr)
     return None
 
 
 async def load_trades(session, condition_id, lo_ts, hi_ts):
     """Every fill on this market between lo_ts and hi_ts, paged newest-first."""
-    out, offset = [], 0
-    while offset < 6000:
-        page = await _get(session, f"{DATA_API}/trades",
-                          {"market": condition_id, "limit": 500, "offset": offset})
-        if not page:
+    out, params = [], {"condition": condition_id, "limit": 1000}
+    for _ in range(6):
+        page = await _get(session, f"{DATA_API}/trades", params)
+        if not page or not page.get("data"):
             break
-        out.extend(page)
-        if len(page) < 500 or min(t["timestamp"] for t in page) < lo_ts:
+        out.extend(page["data"])
+        cursor = page["pagination"].get("next_cursor")
+        if not cursor or out[-1]["timestamp"] < lo_ts:
             break
-        offset += len(page)
+        params = {**params, "cursor": cursor}
     return [t for t in out if lo_ts <= t["timestamp"] <= hi_ts]
 
 
@@ -93,7 +97,7 @@ def reconstruct_book(trades, up_token):
     for t in trades:
         ts = int(t["timestamp"])
         p = float(t["price"])
-        is_up = t["asset"] == up_token
+        is_up = t["token_id"] == up_token
         buy = t["side"] == "BUY"
         # Map the fill onto the Up token's book.
         if is_up:
@@ -382,9 +386,14 @@ async def gather_windows(count, skip_recent):
     sem = asyncio.Semaphore(10)
     async with aiohttp.ClientSession() as s:
         closes = await load_klines(s, (min(wtss) - 5000) * 1000, (max(wtss) + 600) * 1000)
+        if not closes:
+            raise RuntimeError(f"Binance returned no klines ({BINANCE_API}); nothing can be priced")
         spot = await load_klines_1s(s, [(w - 70, w + WINDOW_SECONDS + 10) for w in wtss])
         got = await asyncio.gather(*[load_window(s, sem, w) for w in wtss])
-    return [g for g in got if g], closes, spot
+    ws = [g for g in got if g]
+    if not ws:
+        raise RuntimeError(f"Polymarket returned no settled windows with trades ({GAMMA_API}, {DATA_API})")
+    return ws, closes, spot
 
 
 def _save(path, ws, closes, spot):

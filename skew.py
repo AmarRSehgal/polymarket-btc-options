@@ -29,17 +29,9 @@ Levels = list[tuple[float, float]]      # [(price, size)], best first
 
 DEPTHS = (1, 5, 20)
 
-# Every skew setting lives in skew_config.json, read once at start by the session, the
-# report and the evaluator:
-#   target_horizon_s  the markout horizon the tilts are tuned for
-#   spot_depth        levels of the Binance book behind the spot tilt
-#   pm_depth          levels of the Up-token book behind the microprice
-#   spot_beta_bps     expected BTC move over the target horizon, in basis points per unit of
-#                     Binance imbalance; 0 switches the spot tilt off
-#   sensitivities     the ladder: each tilt runs at these multiples of its base setting
-#   calibrated        where spot_beta_bps came from (recording, date, fit)
-# Change spot_beta_bps only between phases: an arm whose coefficient moves while it
-# trades cannot be scored.
+# Read once at start by the session, the report and the evaluator; the keys are documented in
+# the README. Change spot_beta_bps only between phases: an arm whose coefficient moves while
+# it trades cannot be scored.
 CONFIG = json.loads((Path(__file__).resolve().parent / "skew_config.json").read_text())
 TARGET_HORIZON_S: int = CONFIG["target_horizon_s"]
 SPOT_DEPTH: int = CONFIG["spot_depth"]
@@ -95,7 +87,7 @@ if __name__ == "__main__":
     a = ap.parse_args()
 
     async def main():
-        d = BinanceDepth(f"wss://data-stream.binance.vision/ws/{a.symbol.lower()}@depth20@100ms")
+        d = BinanceDepth(a.symbol.lower())
         task = asyncio.create_task(d.run())
         end = time.time() + a.minutes * 60
         with open(a.out, "a") as fh:

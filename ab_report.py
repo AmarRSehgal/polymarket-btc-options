@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
-from collections import defaultdict
+import statistics
+import sys
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from maker import MakerParams
 from skew import CONFIG as SKEW_CONFIG, SENSITIVITIES, TARGET_HORIZON_S
 
 HERE = Path(__file__).resolve().parent
@@ -39,41 +43,41 @@ PHASES = [{"phase": 1, "started": "2026-09-25", "ended": "2026-10-29",
 DOWNTIME = Path.home() / "personal" / "automation" / "downtime.json"
 MIN_WINDOWS = 200          # no verdict before this many settled windows, fixed before the first fill
 BOOT = 2000
+WINDOW_S = 300
+DECOMP_H = "5"             # markout horizon that splits adverse selection from carry; the kill criterion's
+Q_MAX = MakerParams().q_max
+
+CONTROL = "taker_v1"
+ORIGINALS = ("maker_mid", "maker_model", "maker_anchored")
+LADDER_MS = (0, 100, 200, 300, 400)
+TILTS = ("pmskew", "spotskew")
 
 ARMS = {
-    "taker_v1": ("control", "The original tool, unchanged: buys the ask when N(d2) beats ask + taker fee, "
-                            "polling REST every 3s."),
-    "maker_mid": ("treatment", "Rests quotes around the Polymarket mid. No outside information -- measures "
-                               "what passive quoting alone is worth."),
-    "maker_model": ("treatment", "Rests quotes around the N(d2) model price."),
-    "maker_anchored": ("treatment", "Rests quotes around the Polymarket mid moved by the spot-implied change "
-                                    "since its recent average."),
+    CONTROL: "The original tool, unchanged: buys the ask when N(d2) beats ask + taker fee, polling REST every 3s.",
+    "maker_mid": "Rests quotes around the Polymarket mid. No outside information -- measures what passive "
+                 "quoting alone is worth.",
+    "maker_model": "Rests quotes around the N(d2) model price.",
+    "maker_anchored": "Rests quotes around the Polymarket mid moved by the spot-implied change since its "
+                      "recent average.",
+    **{f"{a}_{ms}ms": f"{a} at {ms}ms order latency, re-quoting every 50ms (latency ladder)."
+       for a in ORIGINALS for ms in LADDER_MS},
+    "maker_micro": "maker_mid, quoting around the Polymarket microprice (the mid pulled toward the thinner "
+                   "side of the top three levels) instead of the mid.",
+    "maker_anchored_pmskew": "maker_anchored, tilted by the Polymarket book: fair value moves by microprice "
+                             "minus mid.",
+    "maker_anchored_spotskew": "maker_anchored, with the BTC price moved by the imbalance of Binance's top 20 "
+                               "levels before it is priced.",
+    "maker_anchored_skew": "maker_anchored with both the Polymarket and the Binance book tilt.",
+    **{f"maker_anchored_{t}_x{k:g}": f"maker_anchored_{t} at {k:g}x sensitivity (sensitivity ladder)."
+       for t in TILTS for k in SENSITIVITIES if k != 1.0},
 }
-
-LADDER_MS = (0, 100, 200, 300, 400)
-for _k in ("mid", "model", "anchored"):
-    for _ms in LADDER_MS:
-        ARMS[f"maker_{_k}_{_ms}ms"] = ("treatment", f"maker_{_k} at {_ms}ms order latency, re-quoting every 50ms "
-                                                   "(latency ladder).")
-# Book-skew arms (skew.py), added 2026-12-24. Each changes one thing in an existing arm,
-# so each is also compared with that arm, not only with the taker.
-SKEW_CONTROL = {"maker_micro": "maker_mid", "maker_anchored_pmskew": "maker_anchored",
-                "maker_anchored_spotskew": "maker_anchored", "maker_anchored_skew": "maker_anchored"}
-ARMS["maker_micro"] = ("treatment", "maker_mid, quoting around the Polymarket microprice (the mid pulled "
-                                    "toward the thinner side of the top three levels) instead of the mid.")
-ARMS["maker_anchored_pmskew"] = ("treatment", "maker_anchored, tilted by the Polymarket book: fair value "
-                                              "moves by microprice minus mid.")
-ARMS["maker_anchored_spotskew"] = ("treatment", "maker_anchored, with the BTC price moved by the imbalance of "
-                                                "Binance's top 20 levels before it is priced.")
-ARMS["maker_anchored_skew"] = ("treatment", "maker_anchored with both the Polymarket and the Binance book tilt.")
-# Sensitivity ladder: each single tilt at the other multiples in skew_config.json.
-for _t in ("pmskew", "spotskew"):
-    for _k in (k for k in SENSITIVITIES if k != 1.0):
-        _n = f"maker_anchored_{_t}_x{_k:g}"
-        ARMS[_n] = ("treatment", f"maker_anchored_{_t} at {_k:g}x sensitivity (sensitivity ladder).")
-        SKEW_CONTROL[_n] = "maker_anchored"
-ARMS = {k: (r, d + f" Phase {PHASE}: {PHASE_RULE.removeprefix('every maker ')}.") if k != "taker_v1" else (r, d)
-        for k, (r, d) in ARMS.items()}
+MAKERS = [a for a in ARMS if a != CONTROL]
+for _a in MAKERS:
+    ARMS[_a] += f" Phase {PHASE}: {PHASE_RULE.removeprefix('every maker ')}."
+# Each book-skew arm (added 2026-12-24) changes one thing in an existing arm, so it is also
+# compared with that arm, not only with the taker.
+SKEW_CONTROL = {a: "maker_mid" if a == "maker_micro" else "maker_anchored"
+                for a in MAKERS[len(ORIGINALS) * (1 + len(LADDER_MS)):]}
 
 KILL = [f"A maker arm whose mean PnL per window is below zero at 95% confidence after {MIN_WINDOWS} "
         "settled windows is stopped.",
@@ -98,6 +102,7 @@ CAVEATS = [
 
 
 def read(name: str) -> list[dict]:
+    """Rows of a recorder file. A runner killed mid-write leaves a torn line; those are skipped."""
     p = DATA / name
     if not p.exists():
         return []
@@ -128,6 +133,10 @@ def max_drawdown(series: list[float]) -> float:
     return worst
 
 
+def day_of(window_ts: int) -> str:
+    return datetime.fromtimestamp(window_ts).date().isoformat()   # local: the session's day
+
+
 def down_dates() -> set[str]:
     """Days the computer was unavailable: the few windows that ran then are not normal sessions."""
     if not DOWNTIME.exists():
@@ -143,35 +152,92 @@ def down_dates() -> set[str]:
     return out
 
 
+def power(diff: list[float], units_per_session: float) -> dict:
+    """What the paired sample can and cannot show, by normal approximation on the per-window
+    differences: the two-sided p-value, the smallest true difference this many windows would
+    detect (5% two-sided, 80% power), and how many more sessions the observed one needs."""
+    n = len(diff)
+    sd = statistics.stdev(diff) if n >= 2 else 0.0
+    if not sd:
+        return {"p_value": None, "mde": None, "sessions_to_detect": None}
+    mean = sum(diff) / n
+    need = (2.8 * sd / mean) ** 2 if mean else math.inf       # 2.8 = z(0.975) + z(0.80)
+    return {"p_value": round(math.erfc(abs(mean) / (sd / math.sqrt(n)) / math.sqrt(2)), 4),
+            "mde": round(2.8 * sd / math.sqrt(n), 4),
+            "sessions_to_detect": None if math.isinf(need) or not units_per_session
+            else max(0, math.ceil((need - n) / units_per_session))}
+
+
+def inventory(path: dict[int, list[tuple[float, float]]], windows: list[int]) -> dict | None:
+    """Time-weighted |position| over the arm's windows, from the position each fill left behind."""
+    if not windows:
+        return None
+    area = at_limit = held = peak = 0.0
+    for w in windows:
+        t0, pos = float(w), 0.0
+        for t, p in sorted(path.get(w, ())) + [(w + WINDOW_S, 0.0)]:
+            dt = max(min(t, w + WINDOW_S) - t0, 0.0)
+            area += abs(pos) * dt
+            at_limit += dt if abs(pos) >= Q_MAX else 0.0
+            peak = max(peak, abs(pos))
+            if t < w + WINDOW_S:
+                t0, pos = t, p
+        held += abs(pos)
+    total = WINDOW_S * len(windows)
+    return {"mean_abs": round(area / total, 3), "max_abs": round(peak, 1), "limit": Q_MAX,
+            "time_at_limit": round(at_limit / total, 4), "settled_abs": round(held / len(windows), 3)}
+
+
+def quote_uptime() -> dict | None:
+    """Share of decision ticks each maker was quoting, and what blocked the rest. From the
+    runner's status file, so it covers the last runner process only."""
+    p = DATA / "status.json"
+    if not p.exists():
+        return None
+    st = json.loads(p.read_text())
+    arms, blocked = {}, Counter()
+    for a, row in st["arms"].items():
+        ticks = {g: n for g, n in row["gates"].items() if not g.startswith(("mode_", "unwind_"))}
+        if sum(ticks.values()):
+            arms[a] = round(ticks.get("quoting", 0) / sum(ticks.values()), 4)
+            blocked.update({g: n for g, n in ticks.items() if g != "quoting"})
+    total = sum(blocked.values())
+    return {"as_of": datetime.fromtimestamp(st["t"], timezone.utc).isoformat(), "scope": "last runner process",
+            "quoting": arms, "blocked_by": {g: round(n / total, 4) for g, n in blocked.most_common()}}
+
+
 def build() -> dict:
     outcomes = {r["window_ts"]: r["outcome"] for r in read("settlements.jsonl")}
-    # Arms added later carry their own window set: the windows.jsonl rows written
-    # before an arm existed do not list it (and rows from before the list existed
-    # hold the original four).
-    original = ("taker_v1", "maker_mid", "maker_model", "maker_anchored")  # rows before "arms" existed
-    ran: dict[str, set[int]] = {a: set() for a in ARMS}
-    # A window written by two processes (a restart mid-window) is only a maker window
-    # if every writer was on the composite; otherwise its fills mix two fair values.
-    mixed = defaultdict(set)
-    for r in read("windows.jsonl"):
-        mixed[r["window_ts"]].add(r.get("spot"))
-    for r in read("windows.jsonl"):
-        if mixed[r["window_ts"]] != {"composite"}:
-            r = {**r, "spot": None}
-        if r["window_ts"] in outcomes:
-            for a in r.get("arms") or original:
-                # The makers moved to the Binance + OKX composite on 2026-09-25; the
-                # Binance-only windows before that are a different arm and are not scored.
-                if a in ran and (a == "taker_v1" or r.get("spot") == "composite"):
-                    ran[a].add(r["window_ts"])
+    windows = read("windows.jsonl")
+    if not outcomes or not windows:
+        raise SystemExit(f"ab_report: no settled windows under {DATA}; nothing written")
+    # A window written by two processes (a restart mid-window) is only a maker window if every
+    # writer was on the Binance + OKX composite; otherwise its fills mix two fair values. The
+    # Binance-only windows before 2026-09-25 are a different arm and are not scored.
+    spots = defaultdict(set)
+    for r in windows:
+        spots[r["window_ts"]].add(r.get("spot"))
     down = down_dates()
-    ran = {a: {w for w in ws if datetime.fromtimestamp(w).date().isoformat() not in down} for a, ws in ran.items()}
-    observed = sorted(set().union(*ran.values()))
+    ran: dict[str, set[int]] = {a: set() for a in ARMS}
+    for r in windows:
+        w = r["window_ts"]
+        if w not in outcomes or day_of(w) in down:
+            continue
+        # Rows list the arms that existed when they were written; the earliest list none.
+        for a in r.get("arms") or (CONTROL, *ORIGINALS):
+            if a in ran and (a == CONTROL or spots[w] == {"composite"}):
+                ran[a].add(w)
+
     per_window: dict[str, dict[int, float]] = {a: defaultdict(float) for a in ARMS}
     stats: dict[str, dict] = {a: defaultdict(float) for a in ARMS}
     markouts: dict[str, dict[str, list[float]]] = {a: defaultdict(list) for a in ARMS}
-    # 10s markout of every maker fill, split by whether the book leaned WITH the fill (we
-    # bought while it leaned up) or AGAINST it. Fills only carry skew from 2026-12-24.
+    ages: dict[str, list[float]] = defaultdict(list)
+    tactics: dict[str, Counter] = defaultdict(Counter)
+    paths: dict[str, dict[int, list]] = {a: defaultdict(list) for a in ARMS}
+    shares: dict[str, dict[int, float]] = {a: defaultdict(float) for a in ARMS}
+    # Target-horizon markout of every maker fill, split by whether the book leaned WITH the
+    # fill (we bought while it leaned up) or AGAINST it. Fills carry skew from 2026-12-24.
+    lean_feats = (("pm", "imb3"), ("spot", "imb20"))
     leaned: dict[tuple, list[float]] = defaultdict(list)
 
     for f in read("fills.jsonl"):
@@ -179,109 +245,126 @@ def build() -> dict:
         if a not in ARMS or w not in ran[a]:
             continue
         s = 1 if f["side"] == "buy" else -1
-        payout = 100.0 if outcomes[w] == "up" else 0.0
-        pnl = s * f["size"] * (payout - f["price_c"]) / 100.0
-        per_window[a][w] += pnl
+        size, price = f["size"], f["price_c"]
+        to_settle_c = s * ((100.0 if outcomes[w] == "up" else 0.0) - price)
+        per_window[a][w] += size * to_settle_c / 100.0
         st = stats[a]
         st["fills"] += 1
-        st["shares"] += f["size"]
-        st["captured_c"] += s * (f["fv_at_place_c"] - f["price_c"]) * f["size"]
-        st["notional"] += f["size"] * (f["price_c"] if s > 0 else 100 - f["price_c"]) / 100.0
-        for h, m in (f.get("markouts") or {}).items():
+        st["shares"] += size
+        st["captured_c"] += s * (f["fv_at_place_c"] - price) * size
+        st["notional"] += size * (price if s > 0 else 100 - price) / 100.0
+        mk = f.get("markouts") or {}
+        for h, m in mk.items():
             if m is not None:
                 markouts[a][h].append(m)
-        m5 = (f.get("markouts") or {}).get(str(TARGET_HORIZON_S))   # fills before 12-24 have none
-        for bk, feat in (("pm", "imb3"), ("spot", "imb20")):
+        # PnL to settlement = (mid at fill - price) + (mid at horizon - mid at fill) + (payout - mid at horizon).
+        mid, m = f.get("mid_c"), mk.get(DECOMP_H)
+        if mid is None or m is None:
+            st["unattributed_c"] += size * to_settle_c
+        else:
+            st["spread_c"] += size * s * (mid - price)
+            st["adverse_c"] += size * (m - s * (mid - price))
+            st["carry_c"] += size * (to_settle_c - m)
+        ages[a].append(f["age_s"])
+        tactics[a][f["tactic"]] += 1
+        paths[a][w].append((f["t"], f["position"]))
+        shares[a][w] += size
+        m_target = mk.get(str(TARGET_HORIZON_S))
+        for bk, feat in lean_feats:
             x = ((f.get("skew") or {}).get(bk) or {}).get(feat)
-            if m5 is not None and x:
-                leaned[(bk, feat, "with" if s * x > 0 else "against")].append(m5)
+            if m_target is not None and x:
+                leaned[(bk, feat, "with" if s * x > 0 else "against")].append(m_target)
 
     for t in read("taker_v1.jsonl"):
         w = t["window_ts"]
-        if w not in ran["taker_v1"]:
+        if w not in ran[CONTROL]:
             continue
         cost = t["entry"] + t["fee"]
-        pnl = (1.0 if t["side"] == outcomes[w] else 0.0) - cost
-        per_window["taker_v1"][w] += pnl
-        st = stats["taker_v1"]
+        per_window[CONTROL][w] += (1.0 if t["side"] == outcomes[w] else 0.0) - cost
+        st = stats[CONTROL]
         st["fills"] += 1
         st["shares"] += 1
         st["fees"] += t["fee"]
         st["notional"] += cost
 
+    # Printed volume per window (recorded from 2026-12-24): what share of it each maker took.
+    tape = defaultdict(float)
+    for r in read("tape.jsonl"):
+        tape[r["window_ts"]] += r["size"]
+
     arms = []
-    for a, (role, desc) in ARMS.items():
+    for a, desc in ARMS.items():
+        maker = a != CONTROL
         mine = sorted(ran[a])
         xs = [per_window[a].get(w, 0.0) for w in mine]
         st, n = stats[a], len(mine)
         total = sum(xs)
         lo, hi = boot_mean_ci(xs)
-        mk = {h: round(sum(v) / len(v), 3) for h, v in sorted(markouts[a].items(), key=lambda kv: int(kv[0])) if v}
+        taped = [w for w in mine if w in tape]
+        ladder = a.rsplit("_", 1) if a.endswith("ms") else None
         arms.append({
-            "name": a, "role": role, "description": desc,
+            "name": a, "role": "treatment" if maker else "control", "description": desc,
             "units": n, "active_units": sum(1 for x in xs if x != 0.0),
             "fills": int(st["fills"]), "size": round(st["shares"], 1),
             # Dollars put at risk across all fills (price for a buy, 100-price for a sell):
-            # the traded volume, which fill counts hide -- a maker fill can be one share or 50.
+            # a maker fill can be one share or 50, which the fill count hides.
             "notional": round(st["notional"], 2),
             "pnl": round(total, 2),
             "pnl_per_unit": round(total / n, 4) if n else None,
             "pnl_per_unit_ci": [round(lo, 4), round(hi, 4)] if n >= 2 else None,
             "pnl_per_size_c": round(100 * total / st["shares"], 3) if st["shares"] else None,
-            # Analysis only, nothing trades on it: the maker rebate, in bps of notional filled,
-            # that would bring this arm to zero. Negative = already profitable. Makers only --
-            # the taker pays fees and would earn no rebate.
-            "breakeven_rebate_bps": round(-1e4 * total / st["notional"], 1)
-            if st["notional"] and role == "treatment" else None,
+            # The maker rebate, in bps of notional filled, that would bring this arm to zero.
+            # Negative = already profitable. Nothing trades on it.
+            "breakeven_rebate_bps": round(-1e4 * total / st["notional"], 1) if st["notional"] and maker else None,
             "roi": round(total / st["notional"], 4) if st["notional"] else None,
             "max_drawdown": round(max_drawdown(xs), 2),
-            "edge_at_fill_c": round(st["captured_c"] / st["shares"], 3) if st["shares"] and role == "treatment" else None,
-            "markouts_c": mk or None,
+            "edge_at_fill_c": round(st["captured_c"] / st["shares"], 3) if st["shares"] and maker else None,
+            "markouts_c": {h: round(sum(v) / len(v), 3)
+                           for h, v in sorted(markouts[a].items(), key=lambda kv: int(kv[0])) if v} or None,
             "fees": round(st["fees"], 2),
-            "ladder": ladder_of(a),
+            "ladder": {"strategy": ladder[0], "latency_ms": int(ladder[1][:-2])} if ladder else None,
+            # Dollars; the four parts sum to pnl. Makers pay no fee on this venue.
+            "decomposition": {"horizon_s": int(DECOMP_H),
+                              **{k: round(st[k + "_c"] / 100.0, 2)
+                                 for k in ("spread", "adverse", "carry", "unattributed")}} if maker else None,
+            "inventory": inventory(paths[a], mine) if maker else None,
+            "fill_stats": {
+                "per_unit": round(st["fills"] / n, 3),
+                "median_age_s": round(statistics.median(ages[a]), 2),      # time resting before the fill
+                "tactics": {k: round(v / st["fills"], 4) for k, v in sorted(tactics[a].items())},
+                "tape_share": round(sum(shares[a][w] for w in taped) / sum(tape[w] for w in taped), 5)
+                if taped else None} if maker and st["fills"] else None,
         })
+    by_name = {r["name"]: r for r in arms}
+
+    by_day: dict[str, dict] = {}
+    for a in ARMS:
+        for w in ran[a]:
+            row = by_day.setdefault(day_of(w), {"date": day_of(w), "pnl": defaultdict(float), "units": Counter()})
+            row["pnl"][a] += per_window[a].get(w, 0.0)
+            row["units"][a] += 1
+    daily = [{**by_day[d], "pnl": {a: round(x, 2) for a, x in by_day[d]["pnl"].items()}} for d in sorted(by_day)]
 
     comparisons = []
-    for a, control in [(a, "taker_v1") for a in ARMS if a != "taker_v1"] + list(SKEW_CONTROL.items()):
+    for a, control in [(a, CONTROL) for a in MAKERS] + list(SKEW_CONTROL.items()):
         both = sorted(ran[a] & ran[control])
         diff = [per_window[a].get(w, 0.0) - per_window[control].get(w, 0.0) for w in both]
         lo, hi = boot_mean_ci(diff)
         n = len(diff)
-        if n < MIN_WINDOWS:
-            verdict = "collecting"
-        elif lo > 0:
-            verdict = "better"
-        elif hi < 0:
-            verdict = "worse"
-        else:
-            verdict = "indistinguishable"
+        verdict = ("collecting" if n < MIN_WINDOWS else "better" if lo > 0 else "worse" if hi < 0
+                   else "indistinguishable")
+        sessions = [d["units"][a] for d in daily if a in d["units"]]
         comparisons.append({"treatment": a, "control": control, "metric": "pnl_per_window",
                             "diff": round(sum(diff) / n, 4) if n else None,
-                            "ci": [round(lo, 4), round(hi, 4)] if n >= 2 else None, "verdict": verdict})
-
-    # Per calendar day (local, the session's day), every arm over the windows it ran.
-    by_day: dict[str, dict] = {}
-    for a in ARMS:
-        for w in ran[a]:
-            d = datetime.fromtimestamp(w).date().isoformat()
-            row = by_day.setdefault(d, {"date": d, "pnl": {}, "units": {}})
-            row["pnl"][a] = round(row["pnl"].get(a, 0.0) + per_window[a].get(w, 0.0), 2)
-            row["units"][a] = row["units"].get(a, 0) + 1
-    daily = [by_day[d] for d in sorted(by_day)]
-
-    # One row per rung per strategy: how PnL, markouts and fills move with latency.
-    by_name = {r["name"]: r for r in arms}
-    curve = []
-    for strat in ("maker_mid", "maker_model", "maker_anchored"):
-        rungs = []
-        for ms in LADDER_MS:
-            r = by_name[f"{strat}_{ms}ms"]
-            rungs.append({"latency_ms": ms, "arm": r["name"], "units": r["units"], "fills": r["fills"],
-                          "breakeven_rebate_bps": r.get("breakeven_rebate_bps"),
-                          "pnl": r["pnl"], "pnl_per_unit": r["pnl_per_unit"], "pnl_per_unit_ci": r["pnl_per_unit_ci"],
-                          "markout_c": (r["markouts_c"] or {}).get("5")})
-        curve.append({"strategy": strat, "markout_horizon_s": 5, "rungs": rungs})
+                            "ci": [round(lo, 4), round(hi, 4)] if n >= 2 else None, "verdict": verdict,
+                            **power(diff, statistics.median(sessions) if sessions else 0.0)})
     decided = [c for c in comparisons if c["verdict"] != "collecting"]
+    tested = [c for c in comparisons if c["p_value"] is not None]
+    bonferroni = 0.05 / len(tested) if tested else None
+
+    def rung(r: dict) -> dict:
+        return {"arm": r["name"], "units": r["units"], "fills": r["fills"],
+                "pnl_per_unit": r["pnl_per_unit"], "pnl_per_unit_ci": r["pnl_per_unit_ci"]}
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -289,43 +372,48 @@ def build() -> dict:
         "venue": "Polymarket", "paper": True, "started": PHASE_STARTED,
         "phase": PHASE, "phase_rule": PHASE_RULE, "previous_phases": PHASES,
         "unit": "window", "min_units_for_verdict": MIN_WINDOWS,
-        # Each comparison carries its own verdict once ITS arm has the sample; the ladder
-        # arms joined later and say "collecting" until they get there.
+        # Each comparison carries its own verdict once ITS arm has the sample; arms that
+        # joined later say "collecting" until they get there.
         "status": "verdict" if decided else "collecting",
-        "headline": headline(min(len(ran[c["treatment"]] & ran["taker_v1"]) for c in comparisons)
-                             if not decided else MIN_WINDOWS, arms, decided or comparisons),
-        "arms": arms, "comparisons": comparisons, "daily": daily, "latency_curve": curve,
-        # One row per rung: how the markouts and the PnL move as the tilt is turned up.
+        "headline": headline(MIN_WINDOWS if decided else min(len(ran[a] & ran[CONTROL]) for a in MAKERS),
+                             decided or comparisons),
+        "arms": arms, "comparisons": comparisons, "daily": daily,
+        "latency_curve": [
+            {"strategy": strat, "markout_horizon_s": 5, "rungs": [
+                {"latency_ms": ms, **rung(r), "breakeven_rebate_bps": r["breakeven_rebate_bps"],
+                 "pnl": r["pnl"], "markout_c": (r["markouts_c"] or {}).get("5")}
+                for ms in LADDER_MS for r in [by_name[f"{strat}_{ms}ms"]]]}
+            for strat in ORIGINALS],
         "skew_config": SKEW_CONFIG,
         "skew_sensitivity": [
-            {"tilt": t, "sensitivity": k, "arm": r["name"], "units": r["units"], "fills": r["fills"],
-             "pnl_per_unit": r["pnl_per_unit"], "pnl_per_unit_ci": r["pnl_per_unit_ci"],
-             "markouts_c": r["markouts_c"]}
-            for t in ("pmskew", "spotskew") for k in SENSITIVITIES
+            {"tilt": t, "sensitivity": k, **rung(r), "markouts_c": r["markouts_c"]}
+            for t in TILTS for k in SENSITIVITIES
             for r in [by_name[f"maker_anchored_{t}" + ("" if k == 1.0 else f"_x{k:g}")]]],
-        "skew_markouts": [{"book": bk, "feature": feat,
-                           **{side: {"fills": len(leaned[(bk, feat, side)]),
-                                     "horizon_s": TARGET_HORIZON_S, "markout_c": round(sum(leaned[(bk, feat, side)]) / len(leaned[(bk, feat, side)]), 3)
-                                     if leaned[(bk, feat, side)] else None} for side in ("with", "against")}}
-                          for bk, feat in (("pm", "imb3"), ("spot", "imb20"))],
+        "skew_markouts": [
+            {"book": bk, "feature": feat,
+             **{side: {"fills": len(ms), "horizon_s": TARGET_HORIZON_S,
+                       "markout_c": round(sum(ms) / len(ms), 3) if ms else None}
+                for side in ("with", "against") for ms in [leaned[(bk, feat, side)]]}}
+            for bk, feat in lean_feats],
+        # Many arms against one control: at 5% each, some "better" verdicts are expected by
+        # chance, and the headline's best arm is picked after the fact.
+        "multiple_comparisons": {
+            "tests": len(tested), "alpha": 0.05, "bonferroni_alpha": bonferroni,
+            "expected_false_positives": round(0.05 * len(tested), 2),
+            "nominal": [f"{c['treatment']} vs {c['control']}" for c in tested if c["p_value"] < 0.05],
+            "survive_bonferroni": [f"{c['treatment']} vs {c['control']}" for c in tested
+                                   if c["p_value"] < bonferroni]},
+        "quote_uptime": quote_uptime(),
         "kill_criteria": KILL, "caveats": CAVEATS,
     }
 
 
-def ladder_of(name: str) -> dict | None:
-    """{"strategy", "latency_ms"} for a ladder arm, None for the originals."""
-    if not name.endswith("ms") or name.count("_") < 2:
-        return None
-    strat, ms = name.rsplit("_", 1)
-    return {"strategy": strat, "latency_ms": int(ms[:-2])}
-
-
-def headline(n: int, arms: list[dict], comps: list[dict]) -> str:
+def headline(n: int, comps: list[dict]) -> str:
     if n < MIN_WINDOWS:
         return (f"Collecting: {n} of {MIN_WINDOWS} settled windows before any arm is scored. "
                 "Numbers below are running totals, not results.")
-    comps = [c for c in comps if c["ci"] and c["control"] == "taker_v1"]
-    best = max(comps, key=lambda c: c["diff"] if c["diff"] is not None else -1e9)
+    best = max((c for c in comps if c["ci"] and c["control"] == CONTROL),
+               key=lambda c: c["diff"] if c["diff"] is not None else -1e9)
     lo, hi = best["ci"]
     word = {"better": "beats", "worse": "trails", "indistinguishable": "cannot yet be told apart from"}[best["verdict"]]
     return (f"The best scored maker ({best['treatment']}) {word} the original taker by "
@@ -333,24 +421,36 @@ def headline(n: int, arms: list[dict], comps: list[dict]) -> str:
             "Latency-ladder arms are still collecting.")
 
 
+def write_atomic(path: Path, doc: dict):
+    """Never leave a half-written report where the publisher will pick it up."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=2))
+    tmp.replace(path)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--output", default=None)
+    ap.add_argument("--output", type=Path)
     a = ap.parse_args()
     doc = build()
     print(doc["headline"])
-    print(f"{'arm':16} {'fills':>6} {'size':>7} {'pnl':>8} {'$/window':>9} {'95% CI':>19} {'c/share':>8} {'mk5s':>6}")
+    print(f"{'arm':26} {'fills':>6} {'size':>8} {'pnl':>9} {'$/window':>9} {'95% CI':>19} "
+          f"{'spread':>8} {'adverse':>8} {'carry':>8} {'mk5s':>6} {'|pos|':>5}")
     for r in doc["arms"]:
         ci = r["pnl_per_unit_ci"] or [float("nan")] * 2
-        mk = (r["markouts_c"] or {}).get("5")
-        print(f"{r['name']:16} {r['fills']:>6} {r['size']:>7} {r['pnl']:>8.2f} {r['pnl_per_unit'] or 0:>9.4f} "
-              f"[{ci[0]:+.4f},{ci[1]:+.4f}] {r['pnl_per_size_c'] or 0:>8.2f} {mk if mk is not None else '-':>6}")
+        d, inv = r["decomposition"] or {}, r["inventory"] or {}
+        print(f"{r['name']:26} {r['fills']:>6} {r['size']:>8} {r['pnl']:>9.2f} {r['pnl_per_unit'] or 0:>9.4f} "
+              f"[{ci[0]:+.4f},{ci[1]:+.4f}] {d.get('spread', 0):>8.2f} {d.get('adverse', 0):>8.2f} "
+              f"{d.get('carry', 0):>8.2f} {(r['markouts_c'] or {}).get('5', '-'):>6} {inv.get('mean_abs', '-'):>5}")
     for c in doc["comparisons"]:
-        print(f"  {c['treatment']} - {c['control']}: {c['diff']} {c['ci']} -> {c['verdict']}")
+        print(f"  {c['treatment']} - {c['control']}: {c['diff']} {c['ci']} -> {c['verdict']}"
+              f"  p={c['p_value']} mde={c['mde']} sessions_to_detect={c['sessions_to_detect']}")
+    mc = doc["multiple_comparisons"]
+    print(f"{mc['tests']} comparisons: {len(mc['nominal'])} below p=0.05 (about {mc['expected_false_positives']} "
+          f"expected by chance), {len(mc['survive_bonferroni'])} survive Bonferroni: {mc['survive_bonferroni']}")
     if a.output:
-        out = Path(a.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(doc, indent=2))
+        write_atomic(a.output, doc)
 
 
 if __name__ == "__main__":

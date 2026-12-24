@@ -138,3 +138,25 @@ def test_breakeven_is_none_when_the_curve_never_crosses():
     curve = [{"lag_seconds": 0, "placebo": False, "roi": 0.02},
              {"lag_seconds": 60, "placebo": False, "roi": 0.01}]
     assert _breakeven_lag(curve) is None
+
+
+def test_monitor_reads_binance_from_the_host_the_live_feed_uses():
+    """api.binance.com answers HTTP 451 from US IPs; that silently starved the job for 52 days."""
+    import polymarket
+    from research import backtest, evaluate, voldiag
+    assert "binance.com" not in polymarket.BINANCE_API
+    assert backtest.BINANCE_API is evaluate.BINANCE_API is voldiag.BINANCE_API is polymarket.BINANCE_API
+
+
+@pytest.mark.parametrize("dead, named", [("binance", "Binance"), ("gamma", "Polymarket")])
+def test_a_dead_upstream_is_named(monkeypatch, dead, named):
+    import asyncio
+    from research import backtest
+
+    async def get(session, url, params, retries=3):
+        if "klines" in url:
+            return None if dead == "binance" else [[0, 0, 0, 0, "50000", 0, 59_999]]
+        return None
+    monkeypatch.setattr(backtest, "_get", get)
+    with pytest.raises(RuntimeError, match=named):
+        asyncio.run(backtest.gather_windows(2, 12))

@@ -22,11 +22,11 @@ import requests
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+from polymarket import BINANCE_API  # noqa: E402
 from pricer import binary_call_price, taker_fee_per_share, twap_effective_seconds  # noqa: E402
 from vol import VolEstimator  # noqa: E402
 
 GAMMA_API = "https://gamma-api.polymarket.com"
-BINANCE_API = "https://api.binance.com"
 WINDOW_SECONDS = 300
 
 

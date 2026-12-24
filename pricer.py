@@ -12,31 +12,18 @@ def _norm_cdf(x: float) -> float:
     return 0.5 * math.erfc(-x / math.sqrt(2))
 
 
-def binary_call_price(
-    S: float, K: float, T_seconds: float, sigma: float, r: float = 0.0
-) -> float:
-    """Price of a binary call (pays $1 if S >= K at expiry).
+def binary_call_price(S: float, K: float, T_seconds: float, sigma: float) -> float:
+    """N(d2): pays $1 if S >= K at expiry. sigma is annualized; rates are nil over five minutes.
 
-    S: current price
-    K: strike price
-    T_seconds: time to expiry in seconds
-    sigma: annualized volatility
-    r: risk-free rate (negligible for short expiries)
+    PAID, off: sigma is a realised EWMA. Deribit's DVOL is free (research/implied_vol.py scores
+    it against this); a per-expiry implied-vol surface (Amberdata, Block Scholes -- see the
+    README table) would give the market's own forecast for the next hour, not 30 days.
     """
-    if T_seconds <= 0:
+    if T_seconds <= 0 or sigma <= 0:
         return 1.0 if S >= K else 0.0
-    if sigma <= 0:
-        return 1.0 if S >= K else 0.0
-
     T = T_seconds / SECONDS_PER_YEAR
-    d2 = (math.log(S / K) + (r - 0.5 * sigma**2) * T) / (sigma * math.sqrt(T))
+    d2 = (math.log(S / K) - 0.5 * sigma**2 * T) / (sigma * math.sqrt(T))
     return _norm_cdf(d2)
-
-
-def binary_put_price(
-    S: float, K: float, T_seconds: float, sigma: float, r: float = 0.0
-) -> float:
-    return 1.0 - binary_call_price(S, K, T_seconds, sigma, r)
 
 
 def edge_cents(model_price: float, market_price: float) -> float:

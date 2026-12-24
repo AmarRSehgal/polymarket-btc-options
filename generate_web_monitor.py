@@ -88,10 +88,7 @@ def _breakeven_lag(curve):
 
 
 def build_payload(windows, skip_recent, permute_rounds, halflife):
-    ws, closes, spot = asyncio.run(gather_windows(windows, skip_recent))
-    if not ws:
-        raise RuntimeError("no settled windows returned -- Gamma or Binance unreachable")
-
+    ws, closes, spot = asyncio.run(gather_windows(windows, skip_recent))    # raises naming the dead upstream
     sigma_at, vol = build_sigma(closes, halflife)
 
     curve = []
@@ -286,8 +283,11 @@ def main(output, validate_path, status, fail_if_stale, windows, skip_recent,
 
     text = json.dumps(payload, indent=2) + "\n"
     if output:
-        pathlib.Path(output).parent.mkdir(parents=True, exist_ok=True)
-        pathlib.Path(output).write_text(text)
+        out = pathlib.Path(output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        tmp.write_text(text)
+        tmp.replace(out)
         sc = payload["scorecard"]
         click.echo(f"wrote {output}: {payload['sample']['windows']} windows, "
                    f"model Brier {sc['brier_model']} vs market {sc['brier_market']}, "

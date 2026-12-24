@@ -70,7 +70,7 @@ def edge_c(q_side: float, sigma_c: float, p: MakerParams) -> float:
 
 def gate(*, now: float, window_ts: int, strike_ok: bool, vol_ready: bool, fv_c: float | None,
          book_bid: int | None, book_ask: int | None, book_updated: float,
-         binance_updated: float, uses_binance: bool, p: MakerParams) -> str | None:
+         spot_updated: float, p: MakerParams) -> str | None:
     """Name of the first check that blocks quoting, or None. Order matters: the
     name is the first thing to read when an arm is quiet."""
     elapsed = now - window_ts
@@ -83,13 +83,12 @@ def gate(*, now: float, window_ts: int, strike_ok: bool, vol_ready: bool, fv_c: 
         return "book_stale"
     if book_bid is None or book_ask is None or book_bid >= book_ask:
         return "book_one_sided"
-    if uses_binance:
-        if not strike_ok:
-            return "no_strike"
-        if not vol_ready:
-            return "vol_warmup"
-        if now - binance_updated > p.binance_stale_s:
-            return "binance_stale"
+    if not strike_ok:
+        return "no_strike"
+    if not vol_ready:
+        return "vol_warmup"
+    if now - spot_updated > p.binance_stale_s:
+        return "binance_stale"
     if fv_c is None:
         return "fv_unseeded"
     if abs(fv_c - (book_bid + book_ask) / 2.0) > p.max_fv_gap_c:

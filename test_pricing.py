@@ -5,7 +5,7 @@
 import math
 
 from polymarket import Market, PolymarketClient, _fee_rate, _twap_lookback
-from pricer import (binary_call_price, binary_put_price, taker_fee_per_share,
+from pricer import (binary_call_price, taker_fee_per_share,
                     twap_effective_seconds)
 from simulator import Simulator
 from vol import VolEstimator
@@ -25,12 +25,6 @@ def test_atm_binary_is_a_coin_flip_less_the_variance_drag():
     """
     p = binary_call_price(100.0, 100.0, 300, 0.5)
     assert 0.499 < p < 0.5
-    assert math.isclose(p + binary_put_price(100.0, 100.0, 300, 0.5), 1.0)
-
-
-def test_call_and_put_are_complements():
-    p = binary_call_price(101.0, 100.0, 300, 0.5)
-    assert math.isclose(p + binary_put_price(101.0, 100.0, 300, 0.5), 1.0)
 
 
 def test_expired_binary_pays_on_moneyness():
