@@ -2,7 +2,14 @@
   "target_horizon_s": 10,
   "spot_depth": 20,
   "pm_depth": 3,
-  "spot_beta_bps": 0.0,
+  "spot_beta_bps": 0.30,
   "sensitivities": [0.5, 1.0, 2.0],
-  "calibrated": null
+  "calibrated": {
+    "date": "2026-12-24",
+    "recording": "Binance BTCUSDT depth20, 25 minutes at 4 samples a second (5,920 rows)",
+    "fit": "imb20 slope with intercept, first half; scored on the second half",
+    "by_horizon_bps": {"1s": 0.295, "5s": 0.520, "10s": 0.296, "30s": -0.166, "60s": -0.022},
+    "t_stat": {"1s": 8.1, "5s": 2.7, "10s": 0.8},
+    "note": "0.30 is the 10s fit and also the 1s fit. At 10s alone it is not distinguishable from zero (t 0.8); the 1s evidence is what supports it. The ladder's 0.15 and 0.60 bracket the 5s fit. Re-fit from paper_data/skew.jsonl after a week of sessions before changing it."
+  }
 }

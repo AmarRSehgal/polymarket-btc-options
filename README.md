@@ -149,7 +149,28 @@ fractions and multiples of it, scored out of sample at 1, 5, 10, 30 and 60 secon
 each horizon's own best fit underneath. A dial tuned for 10s over-reacts at 1s if the
 effect builds slowly and under-reacts if it is all in the first second.
 
-SPOT_CALIBRATION_PLACEHOLDER
+### First calibration (2026-12-24, 25 minutes of the Binance book)
+
+Slope of the next move on top-20 imbalance, fitted on the first half and scored on the
+second:
+
+| horizon | bps per unit of imbalance | t | out-of-sample R2 | sign called |
+|---|---|---|---|---|
+| 1s | 0.295 | 8.1 | 7.1% | 78.9% |
+| 5s | 0.520 | 2.7 | 5.3% | 62.9% |
+| 10s | 0.296 | 0.8 | 1.3% | 57.4% |
+| 30s | -0.166 | -0.2 | -1.1% | |
+| 60s | -0.022 | 0.0 | 0.0% | |
+
+The lean is real for about five seconds and gone by thirty. `spot_beta_bps` is set to
+0.30: the 10-second fit, which is also the 1-second fit, so the dial tuned for the target
+horizon does not over-react at the short end. At 10 seconds alone it cannot be told from
+zero; the 1-second evidence is what supports it. Doubling the dial is better at 5s and
+30s and much worse at 1s, which is why the ladder runs 0.5x and 2x and does not guess.
+Twenty-five minutes is one morning: re-fit from `paper_data/skew.jsonl` after a week.
+
+On an at-the-money window with 150 seconds left, 0.30 bps at an imbalance of 0.6 moves
+the fair value by about 0.7 cents, against a one-cent tick.
 
 ## How It Works
 
