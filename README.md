@@ -723,7 +723,7 @@ sample could detect at 5%/80%) and `sessions_to_detect`. Top level: `multiple_co
 (34 tests against shared controls, Bonferroni survivors) and `quote_uptime` (last runner process
 only, from `status.json`). The report refuses to write when there are no settled windows and
 replaces its output atomically. Daily PnL is now summed exactly and rounded once (it was rounded
-cumulatively, which drifted by up to a few cents).
+cumulatively, which drifted by up to 11 cents on a day).
 
 The daily monitor (`generate_web_monitor.py`) had failed since 2026-11-02 for two reasons, both
 fixed: `research/*.py` called `api.binance.com` (HTTP 451 from US IPs; now `polymarket.BINANCE_API`,
