@@ -688,7 +688,7 @@ committing stays a human step. Mechanism and gotchas:
 ## Testing
 
 ```bash
-env -u PYTHONPATH /opt/local/bin/python3.13 -m pytest                  # 78 tests
+env -u PYTHONPATH /opt/local/bin/python3.13 -m pytest                  # 89 tests
 ```
 
 ## Research tooling
@@ -710,7 +710,69 @@ python3 research/backtest.py --constant-vol 0.31
 # Record live books, then grade them under a cost ladder
 python3 research/collect.py --minutes 30 --out research/data/run.jsonl
 python3 research/evaluate.py research/data/run.jsonl
+
+# Offline studies of the session's own records (paper_data/ by default)
+python3 research/placement_study.py          # fill by queue ahead, markout by size behind, wall persistence
+python3 research/skew_refit.py               # skew coefficients, fitted vs in use, with standard errors
+python3 research/tape_flow.py                # tape order-flow imbalance vs the next mid move
+python3 research/fill_markouts.py [dir] [arm]  # paper fills' markouts by time to expiry, price, tactic
 ```
+
+## Offline studies, first read (2026-12-25)
+
+Two sessions of book and tape: 121 windows, 7.7 hours of two-sided book, 1.3 six-hour sessions.
+Every interval resamples 5-minute windows. That measures noise inside these two sessions and
+nothing about day-to-day change, so none of this is settled before five sessions (about 2026-12-29).
+
+**Placement** (`placement_study.py`; a 5-share order joining the back of the touch every second,
+followed under `paper_venue`'s rules, so fill rates are a lower bound):
+
+| queue ahead (shares) | order-seconds | filled within 30s | 95% CI |
+|---|---|---|---|
+| all | 41,058 | 86.3% | 85.4 to 87.0 |
+| under 566 | 13,686 | 90.6% | 89.9 to 91.3 |
+| 566 to 1,613 | 13,686 | 85.7% | 84.6 to 86.7 |
+| over 1,613 | 13,686 | 82.6% | 81.4 to 83.7 |
+
+| size within 3c behind | fills | 5s markout | 10s markout (95% CI) | 30s markout |
+|---|---|---|---|---|
+| all | 35,424 | -1.98c | -1.80c (-1.98 to -1.62) | -1.81c |
+| under 3,632 | 11,085 | -2.35c | -2.01c (-2.29 to -1.71) | -1.80c |
+| 3,632 to 5,442 | 11,634 | -1.83c | -1.72c (-1.99 to -1.45) | -1.71c |
+| over 5,442 | 11,525 | -1.79c | -1.69c (-1.99 to -1.39) | -1.93c |
+
+A longer queue costs eight points of fill probability from the shortest third to the longest. A
+touch order that fills is nearly two cents worse than the mid ten seconds later whatever rests
+behind it: thin support is 0.3c worse at 10s, and the thirds' intervals overlap, so support is
+not yet shown to matter. Walls (a top-5 level at 3x its side's median size; 17,958 onsets) do
+not hold: 17.8% are still at half size after 5s, 12.2% after 10s, 6.1% after 30s, 3.3% after 60s,
+and under 1% of the ones that go were traded. They are pulled, not eaten. The onset count is
+inflated by levels hovering at the 3x threshold.
+
+**Skew re-fit** (`skew_refit.py`; standard errors clustered by window; 1.1 sessions of rows):
+
+| coefficient | horizon | fitted | se | in use | z |
+|---|---|---|---|---|---|
+| `spot_beta_bps` (Binance top-20 imbalance) | 1s | 0.379 | 0.018 | 0.30 | 4.5 |
+| | 5s | 0.631 | 0.035 | 0.30 | 9.5 |
+| | 10s | 0.585 | 0.052 | 0.30 | 5.5 |
+| | 30s | 0.431 | 0.154 | 0.30 | 0.8 |
+| Polymarket microprice minus mid | 1s | 2.389 | 0.121 | 1 | 11.5 |
+| | 10s | 2.237 | 0.452 | 1 | 2.7 |
+| | 30s | 0.958 | 0.975 | 1 | 0.0 |
+
+Both fits say the tilts in use are about half what these two sessions would pick at 10s, which is
+the direction the `_x2` rungs already test. Nothing was changed.
+
+**Tape flow** (`tape_flow.py`): no edge. Trailing 5/10/30s taker-flow imbalance has an
+out-of-sample R2 of zero or below at every horizon (|t| under 1.5; about 10,000 test rows), against
+2.5% at 1s for the book's top-3 imbalance on the same rows.
+
+**Paper fills** (`fill_markouts.py`, all maker arms, 213,598 fills over 2,898 windows): the last
+minute is where fills go wrong, -3.00c at 5s (95% CI -3.67 to -2.35; 16,842 fills) against +0.55c
+(+0.39 to +0.70) with over 180s left. `improve` fills make +4.86c at 5s, `rest` fills lose 0.62c
+(-0.79 to -0.46). Price band shows nothing. The 10s markout exists only for the 124 windows since
+2026-12-24 (-1.96c, CI -2.80 to -1.12), so it cannot be set beside the all-phase 5s and 30s rows.
 
 ## Report additions (2026-12-24)
 
@@ -752,39 +814,51 @@ Paid, switched off (prices from each vendor's own page, checked 2026-12-24):
 
 Each item: what, why, how, done when.
 
-1. **Order placement, agreed plan.** (1) Done: book + tape recorder (`skew.jsonl` ten levels a side
-   each second, `tape.jsonl` every print). (2) After about a week of data, an offline study in
-   `research/`: fill probability by queue ahead, markout by size resting behind a price, and wall
-   persistence; read first Moallemi & Yuan (value of queue position), Huang-Lehalle-Rosenbaum
-   (queue-reactive model), Cont-Stoikov-Talreja. Done when each has a table with n and a CI.
+1. **Order placement, agreed plan.** (1) Done: book + tape recorder. (2) First read done
+   (`research/placement_study.py`, "Offline studies" above) on 1.3 sessions; re-run it on five or
+   more sessions and replace the tables. Done when the support and queue thirds either separate or
+   are shown not to at a quarter-tick, across days. Read first Moallemi & Yuan (value of queue
+   position), Huang-Lehalle-Rosenbaum (queue-reactive model), Cont-Stoikov-Talreja.
    (3) Two paper arms: support credit (edge discount for size resting behind our price), and never
-   step in front of nothing. (4) Utility-scored ladder: per level, utility = fill probability x
-   (edge - expected post-fill markout); best level per band per side, a switching cost for forfeited
-   queue, joint scoring of levels, size by support. Arms change only between phases.
-2. **Re-fit the skew coefficient.** After a week of sessions run
-   `research/skew_eval.py paper_data/skew.jsonl`; change `spot_beta_bps` in `skew_config.json` only
-   if the 10s out-of-sample R2 beats the current 0.30 setting, and only between phases.
-3. **Recorder limit at extreme prices (known, not fixed).** `clob_ws.to_cents` keys levels in
+   step in front of nothing. The first read does not support the credit yet (0.3c, intervals
+   overlap). (4) Utility-scored ladder: per level, utility = fill probability x (edge - expected
+   post-fill markout); best level per band per side, a switching cost for forfeited queue, joint
+   scoring of levels, size by support. Arms change only between phases.
+2. **Placement study, gaps the first read exposed.** It follows touch orders only: add orders one
+   and two ticks behind (`orders`, loop over `lv[:3]`), which the ladder in 1(4) needs. Walls flicker
+   at the 3x threshold: time them with hysteresis (on at 3x, off at 1.5x) in `walls`. Fill
+   probability ignores cancellations ahead; bound it from above by crediting the visible shrink at
+   the level, and report both. Done when each table has the extra rows with n and CI.
+3. **Owner's call: the skew coefficients.** `research/skew_refit.py` puts the 10s fits at 0.585
+   bps (se 0.052) against `spot_beta_bps` 0.30, and 2.24 (se 0.45) against the microprice tilt's 1,
+   on 1.1 sessions. Re-run after five sessions; change `skew_config.json` only between phases, and
+   only if the fit still excludes the value in use and `skew_eval.py`'s 10s out-of-sample R2 agrees.
+4. **Markout horizons on one sample.** The 10s markout is recorded only since 2026-12-24, so
+   `research/fill_markouts.py` compares it with 5s and 30s over different windows. Add a flag that
+   keeps only fills carrying every horizon. Done when the three horizons share n.
+5. **Why the last minute loses 3c a fill.** `fill_markouts.py` shows fills with under 60s left at
+   -3.00c (5s). Split them by unwind/close tactic and by position sign from `fills.jsonl` to tell
+   forced closing from adverse selection. Done when the table says which.
+6. **Recorder limit at extreme prices (known, not fixed).** `clob_ws.to_cents` keys levels in
    integer cents; below 4% / above 96% the venue ticks in tenths of a cent, so levels collapse and a
    bid can show at price 0 (seen in `skew.jsonl`). Fix by keying in tenths of a cent in `UpBook`
    and the recorder; it changes the recorded row format, so do it at a phase boundary. Done when no
-   recorded level is 0 or 100.
-4. **Research modules planned, not built** (all offline, free data): tape order-flow imbalance vs
-   the next 5/10/30s mid move (reuse `skew_eval.evaluate` on `tape.jsonl`); spread, depth and
-   one-sided-book share by price and time to expiry (`quote_uptime` shows `book_one_sided` is the
-   main blocker); markout by time-to-expiry, price band and tactic from `fills.jsonl`; Deribit DVOL
-   vs the EWMA as a forecast of the next five minutes' realised vol. Each is done when it prints a
-   table with sample size, baseline and t-stat or CI, whatever the answer.
-5. **Not measured: loop latency and true fill rate.** Only `loop_lag_max_s` of the last 30s is
-   kept, and placed orders are not logged, so latency percentiles and fills per quote cannot be
-   computed. Needs a new recorder file (orders placed/cancelled, per-tick lag) in `paper_ab.py` at
-   a phase boundary.
-6. **Cross-venue lead-lag and counterparty study.** Record Binance / OKX / Coinbase ticks to
+   recorded level is 0 or 100. The offline studies skip prices outside 5..95 until then.
+7. **Research modules planned, not built** (offline, free data): spread and depth by price and
+   time to expiry from `skew.jsonl` (the one-sided-book share cannot come from it: the recorder
+   writes only two-sided seconds, so that needs item 8's recorder change); Deribit DVOL vs the EWMA
+   as a forecast of the next five minutes' realised vol. Each is done when it prints a table with
+   sample size, baseline and t-stat or CI, whatever the answer.
+8. **Not measured: loop latency, true fill rate, one-sided seconds.** Only `loop_lag_max_s` of the
+   last 30s is kept, placed orders are not logged, and no row is written while the book is
+   one-sided. Needs a new recorder file (orders placed/cancelled, per-tick lag, book state) in
+   `paper_ab.py` at a phase boundary.
+9. **Cross-venue lead-lag and counterparty study.** Record Binance / OKX / Coinbase ticks to
    measure which leads; classify the wallets on the other side of paper fills from Data API v2
    `proxy_wallet`. Not started.
-7. **README.** The sections above the A/B still carry the long September narrative; cut to the
+10. **README.** The sections above the A/B still carry the long September narrative; cut to the
    result tables. `~/personal/CLAUDE.md` describes this repo as of the taker only.
-8. **Owner's call.** `publish_ab.sh` and `run_daily.sh` exit 0 after a failed run (they notify
+11. **Owner's call.** `publish_ab.sh` and `run_daily.sh` exit 0 after a failed run (they notify
    instead), so launchd shows success; the monitor's v2 paging has no unit test yet; the feed
    classes now share one reconnect loop (`feed._stream`), smoke-tested for 50s on live public data
    only.
